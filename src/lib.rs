@@ -3,3 +3,4 @@
 pub mod gguf;
 pub mod model_info;
 pub mod ollama;
+pub mod system;
