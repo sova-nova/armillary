@@ -1,11 +1,13 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use local_dashchat::doctor::{self, Level};
 use local_dashchat::gguf::GgufHeader;
 use local_dashchat::model_info::{ModelInfo, format_parameter_count};
+use local_dashchat::ollama::{self, Client};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -21,15 +23,22 @@ enum Command {
         /// Path to a .gguf file
         file: PathBuf,
     },
+    /// Check which Ollama server is answering, who runs it and where its models are
+    Doctor {
+        /// Server address; overrides OLLAMA_HOST (default http://127.0.0.1:11434)
+        #[arg(long)]
+        host: Option<String>,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
-        Command::Inspect { file } => inspect(&file),
+        Command::Inspect { file } => inspect(&file).map(|()| ExitCode::SUCCESS),
+        Command::Doctor { host } => run_doctor(host),
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(message) => {
             eprintln!("error: {message}");
             ExitCode::FAILURE
@@ -110,4 +119,46 @@ fn inspect(path: &Path) -> Result<(), String> {
         println!("Note: no chat template is embedded; the Modelfile will need a TEMPLATE.");
     }
     Ok(())
+}
+
+fn run_doctor(host: Option<String>) -> Result<ExitCode, String> {
+    // Same precedence as the ollama CLI, plus the flag on top.
+    let raw = host
+        .or_else(|| std::env::var("OLLAMA_HOST").ok())
+        .unwrap_or_default();
+    let client = Client::new(ollama::resolve_host(&raw).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+
+    // A CLI making a handful of requests needs no thread pool (ADR 0001).
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start async runtime: {e}"))?;
+    let facts = runtime.block_on(doctor::probe(&client));
+    let findings = doctor::diagnose(&facts);
+
+    let color = std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    for finding in &findings {
+        let (label, code) = match finding.level {
+            Level::Ok => ("  OK ", "32"),
+            Level::Info => (" INFO", "2"),
+            Level::Warn => (" WARN", "33"),
+            Level::Fail => (" FAIL", "31"),
+        };
+        if color {
+            println!("\x1b[{code}m{label}\x1b[0m  {}", finding.message);
+        } else {
+            println!("{label}  {}", finding.message);
+        }
+        if let Some(fix) = &finding.fix {
+            println!("       -> {fix}");
+        }
+    }
+
+    let failed = findings.iter().any(|f| f.level == Level::Fail);
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
