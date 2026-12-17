@@ -2,6 +2,7 @@
 //! (ADR 0004).
 
 mod app;
+mod live;
 mod status;
 
 use cxx_qt_lib::{QQmlApplicationEngine, QUrl};

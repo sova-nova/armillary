@@ -1,13 +1,23 @@
 use cxx_qt_build::{CxxQtBuilder, QmlModule};
 
 fn main() {
-    CxxQtBuilder::new_qml_module(
-        QmlModule::new("io.github.sova_nova.armillary").qml_file("qml/Main.qml"),
+    let builder = CxxQtBuilder::new_qml_module(
+        QmlModule::new("io.github.sova_nova.armillary")
+            .qml_files(["qml/Main.qml", "qml/MemoryBar.qml"]),
     )
     // QApplication (Qt Widgets) is needed for KDE's desktop style, which
     // draws controls with QStyle so they match Breeze.
     .qt_module("Widgets")
     .cpp_file("cpp/app.cpp")
-    .files(["src/app.rs", "src/status.rs"])
-    .build();
+    .files(["src/app.rs", "src/live.rs", "src/status.rs"]);
+
+    // SAFETY: only adds a warning flag; nothing cxx-qt relies on changes.
+    // GCC 16 warns about code inside Qt's own headers (-Wsfinae-incomplete),
+    // which we cannot fix and which hides warnings about our own code.
+    let builder = unsafe {
+        builder.cc_builder(|cc| {
+            cc.flag_if_supported("-Wno-sfinae-incomplete");
+        })
+    };
+    builder.build();
 }

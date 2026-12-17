@@ -8,6 +8,7 @@ pub mod blob;
 pub mod display;
 pub mod doctor;
 pub mod gguf;
+pub mod hardware;
 pub mod import;
 pub mod model_info;
 pub mod ollama;

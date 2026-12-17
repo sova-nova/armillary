@@ -19,6 +19,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 /// Uploads, creates and model loads can legitimately take many minutes.
 const LONG_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Unloading frees memory and returns quickly, but the server finishes any
+/// request still running on the model first.
+const UNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug, thiserror::Error)]
 pub enum OllamaError {
     #[error("invalid server address {0:?}")]
@@ -319,6 +323,22 @@ impl Client {
             .http
             .post(self.endpoint("api/generate"))
             .timeout(LONG_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| self.request_error(e))?;
+        Self::check(response).await.map(|_| ())
+    }
+
+    /// Frees a loaded model's memory now instead of waiting for its
+    /// keep-alive to run out. A generate request with no prompt and a
+    /// keep-alive of 0 is Ollama's documented way to unload.
+    pub async fn unload(&self, model: &str) -> Result<(), OllamaError> {
+        let body = serde_json::json!({ "model": model, "keep_alive": 0, "stream": false });
+        let response = self
+            .http
+            .post(self.endpoint("api/generate"))
+            .timeout(UNLOAD_TIMEOUT)
             .json(&body)
             .send()
             .await
