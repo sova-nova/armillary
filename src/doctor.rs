@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use reqwest::Url;
 
+use crate::display;
 use crate::ollama::{Client, LocalModel, OllamaError, RunningModel};
 use crate::system::{self, Binary, ServiceInfo, StoreContents, User};
 
@@ -400,7 +401,7 @@ pub fn diagnose(facts: &Facts) -> Vec<Finding> {
                     Level::Warn,
                     format!(
                         "{n} model(s) in {whose} {} are not visible to the answering server",
-                        other.path.display()
+                        display::path(&other.path)
                     ),
                 )
                 .fix(fix),
@@ -423,7 +424,10 @@ pub fn diagnose(facts: &Facts) -> Vec<Finding> {
             let cli_version = cli.version.as_deref().unwrap_or("unknown version");
             out.push(Finding::new(
                 Level::Info,
-                format!("`ollama` command: {} ({cli_version})", cli.path.display()),
+                format!(
+                    "`ollama` command: {} ({cli_version})",
+                    display::path(&cli.path)
+                ),
             ));
             if let (Some(server), Some(client)) = (server_version, cli.version.as_deref())
                 && server != client
@@ -459,7 +463,7 @@ pub fn diagnose(facts: &Facts) -> Vec<Finding> {
             .map(|b| {
                 format!(
                     "{} ({})",
-                    b.path.display(),
+                    display::path(&b.path),
                     b.version.as_deref().unwrap_or("unknown")
                 )
             })
@@ -527,7 +531,7 @@ fn describe_store(store: &Store) -> String {
         StoreContents::Missing => "does not exist yet".to_owned(),
         StoreContents::Unreadable => "not readable by you".to_owned(),
     };
-    format!("{} ({contents})", store.path.display())
+    format!("{} ({contents})", display::path(&store.path))
 }
 
 fn gib(bytes: u64) -> f64 {

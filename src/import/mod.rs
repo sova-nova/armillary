@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 use crate::arch_support::{self, ArchSupport};
 use crate::blob::{self, BlobDigest, Placement, ReflinkSupport};
+use crate::display;
 use crate::doctor::{self, Facts, Level, ServerOwner, ServerStatus, StoreRole};
 use crate::gguf::GgufHeader;
 use crate::model_info::ModelInfo;
@@ -146,7 +147,7 @@ pub async fn plan(
             if !read_info(projector)?.is_projector {
                 blockers.push(format!(
                     "{} is not a vision projector (mmproj) file",
-                    projector.display()
+                    display::path(projector)
                 ));
             }
             files.push(planned_file(projector, true)?);
@@ -155,8 +156,8 @@ pub async fn plan(
             if let Some(found) = plan::projector_next_to(path).filter(|_| !info.is_projector) {
                 notes.push(format!(
                     "{} is next to this model. If it belongs to it and you want image input, add --mmproj {}",
-                    found.display(),
-                    found.display()
+                    display::path(&found),
+                    display::path(&found)
                 ));
             }
         }
@@ -237,7 +238,7 @@ pub async fn plan(
             "Not enough disk space: the import may copy {:.1} GiB, but only {:.1} GiB is free in {}",
             gib(needed),
             gib(free),
-            store_dir.as_deref().unwrap_or(Path::new("?")).display()
+            display::path(store_dir.as_deref().unwrap_or(Path::new("?")))
         )),
         None if needed > 0 => notes.push(format!(
             "Could not check free space where the server stores models; the import copies {:.1} GiB",
@@ -273,19 +274,19 @@ pub async fn plan(
 }
 
 fn read_info(path: &Path) -> Result<ModelInfo, String> {
-    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", display::path(path)))?;
     let header = GgufHeader::read(BufReader::new(file))
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        .map_err(|e| format!("cannot read {}: {e}", display::path(path)))?;
     Ok(ModelInfo::from_header(&header, path))
 }
 
 fn planned_file(path: &Path, is_projector: bool) -> Result<PlannedFile, String> {
     let meta =
-        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", display::path(path)))?;
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("{} has no usable file name", path.display()))?
+        .ok_or_else(|| format!("{} has no usable file name", display::path(path)))?
         .to_owned();
     Ok(PlannedFile {
         path: path.to_path_buf(),
@@ -451,7 +452,7 @@ async fn hash(
     }
     task.await
         .map_err(|e| format!("hashing {} stopped: {e}", file.file_name))?
-        .map_err(|e| format!("cannot read {}: {e}", file.path.display()))
+        .map_err(|e| format!("cannot read {}: {e}", display::path(&file.path)))
 }
 
 async fn put_on_server(

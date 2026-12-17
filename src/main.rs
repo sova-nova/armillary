@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use local_dashchat::arch_support::ArchSupport;
+use local_dashchat::display;
 use local_dashchat::doctor::{self, Level};
 use local_dashchat::gguf::GgufHeader;
 use local_dashchat::import::{self, Done, Event, ImportOptions, ImportPlan, Verification};
@@ -102,14 +103,14 @@ fn main() -> ExitCode {
 }
 
 fn inspect(path: &Path) -> Result<(), String> {
-    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", display::path(path)))?;
     let file_size = file.metadata().map(|m| m.len()).ok();
     let header = GgufHeader::read(BufReader::new(file))
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        .map_err(|e| format!("cannot read {}: {e}", display::path(path)))?;
     let info = ModelInfo::from_header(&header, path);
 
     let unknown = || "unknown".to_owned();
-    println!("File:            {}", path.display());
+    println!("File:            {}", display::path(path));
     if let Some(size) = file_size {
         println!(
             "File size:       {:.2} GiB",
@@ -247,8 +248,8 @@ fn run_import(
 
     if let Some(target) = modelfile_path {
         std::fs::write(target, &plan.modelfile)
-            .map_err(|e| format!("cannot write {}: {e}", target.display()))?;
-        println!("Saved the Modelfile to {}", target.display());
+            .map_err(|e| format!("cannot write {}: {e}", display::path(target)))?;
+        println!("Saved the Modelfile to {}", display::path(target));
     }
     if dry_run {
         println!();

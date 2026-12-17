@@ -239,7 +239,7 @@ impl Client {
         let file = tokio::fs::File::open(path)
             .await
             .map_err(|e| OllamaError::Request {
-                url: path.display().to_string(),
+                url: crate::display::path(path),
                 reason: e.to_string(),
             })?;
         let url = self.endpoint(&format!("api/blobs/{digest}"));
