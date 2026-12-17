@@ -16,6 +16,9 @@ pub const DEFAULT_HOST: &str = "http://127.0.0.1:11434";
 /// not answered after this long is treated as unreachable.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Uploads, creates and model loads can legitimately take many minutes.
+const LONG_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
 #[derive(Debug, thiserror::Error)]
 pub enum OllamaError {
     #[error("invalid server address {0:?}")]
@@ -26,6 +29,9 @@ pub enum OllamaError {
     NotOllama { url: String, reason: String },
     #[error("request to {url} failed: {reason}")]
     Request { url: String, reason: String },
+    /// Ollama answered with an error of its own, e.g. `{"error": "..."}`.
+    #[error("Ollama reported an error: {message}")]
+    Api { status: u16, message: String },
 }
 
 /// Resolves an `OLLAMA_HOST` value the same way the `ollama` CLI does.
@@ -204,6 +210,160 @@ impl Client {
             })
     }
 
+    /// Whether the server has a blob (`HEAD /api/blobs/<digest>`).
+    pub async fn blob_exists(&self, digest: &str) -> Result<bool, OllamaError> {
+        let url = self.endpoint(&format!("api/blobs/{digest}"));
+        let response = self
+            .http
+            .head(url)
+            .send()
+            .await
+            .map_err(|e| self.request_error(e))?;
+        match response.status().as_u16() {
+            200 => Ok(true),
+            404 => Ok(false),
+            status => Err(OllamaError::Api {
+                status,
+                message: format!("HEAD blob returned HTTP {status}"),
+            }),
+        }
+    }
+
+    /// Uploads a file as a blob (`POST /api/blobs/<digest>`). The server
+    /// checks the bytes against the digest and rejects a mismatch.
+    pub async fn upload_blob(
+        &self,
+        digest: &str,
+        path: &std::path::Path,
+    ) -> Result<(), OllamaError> {
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| OllamaError::Request {
+                url: path.display().to_string(),
+                reason: e.to_string(),
+            })?;
+        let url = self.endpoint(&format!("api/blobs/{digest}"));
+        let response = self
+            .http
+            .post(url)
+            .timeout(LONG_TIMEOUT)
+            .body(reqwest::Body::from(file))
+            .send()
+            .await
+            .map_err(|e| self.request_error(e))?;
+        Self::check(response).await.map(|_| ())
+    }
+
+    /// Creates a model from uploaded blobs (`POST /api/create`), calling
+    /// `on_status` for each progress message the server streams back.
+    ///
+    /// `files` maps each original file name to its digest; split models
+    /// must keep their shard file names.
+    pub async fn create(
+        &self,
+        model: &str,
+        files: &[(String, String)],
+        mut on_status: impl FnMut(&str),
+    ) -> Result<(), OllamaError> {
+        let files: serde_json::Map<String, serde_json::Value> = files
+            .iter()
+            .map(|(name, digest)| (name.clone(), digest.clone().into()))
+            .collect();
+        let body = serde_json::json!({ "model": model, "files": files, "stream": true });
+        let mut response = self
+            .http
+            .post(self.endpoint("api/create"))
+            .timeout(LONG_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| self.request_error(e))?;
+        response = Self::check(response).await?;
+
+        // The body is newline-delimited JSON. Once streaming has started the
+        // HTTP status stays 200, so errors arrive as {"error": "..."} lines.
+        let mut pending = Vec::new();
+        let mut succeeded = false;
+        while let Some(chunk) = response.chunk().await.map_err(|e| self.request_error(e))? {
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                match parse_status_line(&line)? {
+                    Some(status) => {
+                        succeeded |= status == "success";
+                        on_status(&status);
+                    }
+                    None => continue,
+                }
+            }
+        }
+        if let Some(status) = parse_status_line(&pending)? {
+            succeeded |= status == "success";
+            on_status(&status);
+        }
+        if succeeded {
+            Ok(())
+        } else {
+            Err(OllamaError::Api {
+                status: 200,
+                message: "create ended without reporting success".into(),
+            })
+        }
+    }
+
+    /// Loads a model into memory and unloads it straight away, to prove it
+    /// can run: `POST /api/generate` with no prompt and `keep_alive: 0`.
+    pub async fn load_and_unload(&self, model: &str) -> Result<(), OllamaError> {
+        let body = serde_json::json!({ "model": model, "keep_alive": 0, "stream": false });
+        let response = self
+            .http
+            .post(self.endpoint("api/generate"))
+            .timeout(LONG_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| self.request_error(e))?;
+        Self::check(response).await.map(|_| ())
+    }
+
+    /// Turns a non-success response into `OllamaError::Api`, using Ollama's
+    /// `{"error": "..."}` body when there is one.
+    async fn check(response: reqwest::Response) -> Result<reqwest::Response, OllamaError> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let text = response.text().await.unwrap_or_default();
+        let message = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| {
+                if text.is_empty() {
+                    format!("HTTP {status}")
+                } else {
+                    text
+                }
+            });
+        Err(OllamaError::Api {
+            status: status.as_u16(),
+            message,
+        })
+    }
+
+    fn request_error(&self, e: reqwest::Error) -> OllamaError {
+        if e.is_connect() {
+            OllamaError::Unreachable {
+                url: self.base.to_string(),
+                reason: "connection refused".into(),
+            }
+        } else {
+            OllamaError::Request {
+                url: self.base.to_string(),
+                reason: e.to_string(),
+            }
+        }
+    }
+
     /// Joins an API path onto the base URL, keeping any base path
     /// (an `OLLAMA_HOST` such as `host:8080/proxy` is allowed).
     fn endpoint(&self, path: &str) -> Url {
@@ -212,6 +372,33 @@ impl Client {
         url.set_path(&format!("{base_path}/{path}"));
         url
     }
+}
+
+/// Parses one line of a streamed status response. Returns the status text,
+/// `None` for a blank line, or the error the server reported.
+fn parse_status_line(line: &[u8]) -> Result<Option<String>, OllamaError> {
+    let line = String::from_utf8_lossy(line);
+    let line = line.trim();
+    if line.is_empty() {
+        return Ok(None);
+    }
+    let value: serde_json::Value = serde_json::from_str(line).map_err(|_| OllamaError::Api {
+        status: 200,
+        message: format!("unexpected line in response: {line}"),
+    })?;
+    if let Some(error) = value.get("error").and_then(|e| e.as_str()) {
+        return Err(OllamaError::Api {
+            status: 200,
+            message: error.to_owned(),
+        });
+    }
+    Ok(Some(
+        value
+            .get("status")
+            .and_then(|s| s.as_str())
+            .unwrap_or_default()
+            .to_owned(),
+    ))
 }
 
 #[cfg(test)]
@@ -299,5 +486,21 @@ mod tests {
         let r: RunningModel = serde_json::from_str(ps).unwrap();
         assert_eq!((r.size, r.size_vram, r.context_length), (9000, 6000, 4096));
         assert_eq!(r.details, ModelDetails::default());
+    }
+
+    #[test]
+    fn parses_create_status_lines() {
+        assert_eq!(
+            parse_status_line(b"{\"status\":\"parsing GGUF\"}\n")
+                .unwrap()
+                .as_deref(),
+            Some("parsing GGUF")
+        );
+        assert_eq!(parse_status_line(b"  \n").unwrap(), None);
+        let err = parse_status_line(br#"{"error":"invalid split GGUF","status":400}"#).unwrap_err();
+        assert!(
+            matches!(err, OllamaError::Api { ref message, .. } if message == "invalid split GGUF")
+        );
+        assert!(parse_status_line(b"not json").is_err());
     }
 }

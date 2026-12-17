@@ -1,5 +1,6 @@
 //! Tools for importing and running local LLMs with Ollama.
 
+pub mod blob;
 pub mod doctor;
 pub mod gguf;
 pub mod import;
