@@ -1,0 +1,50 @@
+# Project context (name TBD)
+
+An open-source desktop tool for running local LLMs through Ollama on Fedora Linux (KDE Plasma). It is meant to make importing, tuning and chatting with local models easier, and later to serve as the front end for the owner's own agent harness. The project name is undecided; pick one as the repo takes shape.
+
+## Why this exists
+
+The owner wants a nicer front end for local models than `ollama run` in a terminal, and found that importing GGUF files from Hugging Face into Ollama produces confusing failures. Existing chat clients (Open WebUI, LibreChat, AnythingLLM, Jan, Page Assist, and native ones like KAIChat, ChatQT, Alpaca) cover generic chat well. None of them help with the problems below, so the project should focus on those instead of being another generic chat client.
+
+## Problems hit while setting up (the features should prevent these)
+
+1. **Didn't know what to download from a Hugging Face repo.** A single `.gguf` is usually enough; cloning pulls every quant. Exceptions: vision models need a separate `mmproj` file, and split models (`-00001-of-0000N.gguf`) must be merged with `llama-gguf-split --merge` before Ollama can import them.
+2. **Didn't know a Modelfile was needed.** Ollama can't use a bare `.gguf`. You write a Modelfile (`FROM ./file.gguf`), then run `ollama create <name> -f Modelfile`. The name is any local label; Ollama does not check that it matches the model.
+3. **Opaque 500 error.** `ollama run gemma4` returned only `500 Internal Server Error: unable to load model: <blob path>`. The real cause was only visible in the server log (`OLLAMA_DEBUG=1 ollama serve`): `unknown model architecture: 'gemma4'`. Ollama 0.12.10 didn't support the architecture; updating Ollama fixed it. The GGUF itself was valid (Gemma4 coding merge, 12B, Q4_K_M, 6.86 GiB).
+4. **Reinstalling silently changed which server answered.** The installer re-enabled the systemd service, which uses a different model store, so `ollama run gemma4` started "pulling manifest" (downloading the official library model) instead of using the imported one. Fix: disable the service and go back to the manual `ollama serve`.
+5. **Context and VRAM trade-offs were unclear.** Bigger `num_ctx` grows the KV cache and can spill layers onto the CPU (visible in `ollama ps`). `OLLAMA_FLASH_ATTENTION=1` with `OLLAMA_KV_CACHE_TYPE=q8_0` shrinks the cache.
+6. **Model sizing.** MoE models like Qwen4-35B-A3B are ~36 GB at Q4_K_M despite "3B active", so they don't fit in 12 GB without expert offload. 12B-class models at Q4 (e.g. Gemma 4 12B) fit comfortably.
+
+## Planned features
+
+Build in this order. Each stage should be useful on its own.
+
+1. **GGUF import helper** (first milestone, start as a CLI)
+   - Read GGUF metadata: architecture, parameter size, quant/file type, trained context length, whether a chat template is embedded.
+   - Detect split files and multimodal models that need an `mmproj` file.
+   - Check the installed Ollama version, and warn when the architecture may be unsupported (point the user to update instead of a bare 500).
+   - Generate the Modelfile, suggest a sensible name (model + size + quant), and run `ollama create`.
+   - Check which Ollama server is answering and where its model store is, to catch the systemd vs. manual-server mix-up.
+2. **Resource and tuning dashboard**
+   - Show loaded models and the CPU/GPU split (`ollama ps` / API).
+   - Estimate KV cache memory for a given `num_ctx` from model metadata, against available VRAM.
+   - Edit Modelfile parameters visually (`num_ctx`, sampling, `num_gpu`, stop tokens, system prompt) and recreate the model.
+   - Surface server env settings (flash attention, KV cache type, keep-alive).
+3. **Chat and harness front end**
+   - A pleasant chat view over Ollama's HTTP API (`/api/chat`, streaming).
+   - Later: the UI for the owner's own agent loop, showing tool calls, approval prompts, and a context-usage meter.
+4. **Fedora packaging** (later): RPM spec or COPR repo, and possibly a Flatpak.
+
+## Tech direction (not decided)
+
+- Native KDE: C++ with Qt6/QML and Kirigami (matches the desktop; the owner already writes C++).
+- Faster prototyping: Python with Qt (PySide6), or Tauri.
+- Either way, talk to Ollama only through its HTTP API so the backend can be swapped later (Ollama also has an OpenAI-compatible endpoint at `/v1`).
+- GGUF metadata can be read directly from the file header; no need to load the model.
+- License: the owner prefers genuinely open source (OSI-approved). Pick a license early.
+
+## Working notes for Claude
+
+- Verify Ollama API details and version-specific behavior against current docs before relying on them; Ollama changes quickly.
+- Prefer small, reviewable steps and explain trade-offs.
+- Never assume Ollama runs as a systemd service on this machine.
