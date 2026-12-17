@@ -12,6 +12,7 @@
 
 - **`inspect`** reads a GGUF file's header and shows what's inside (architecture, real parameter count, quantization, context length, chat template, split parts, vision projector) in milliseconds, without loading the model.
 - **`doctor`** tells you which Ollama server is answering, who runs it (your own `ollama serve`, the systemd service or another user), where its models are stored, and points out mix-ups, such as models sitting in a store the running server can't see.
+- **`estimate`** works out how much memory an installed model needs at a given context length and KV cache type, layer by layer as llama.cpp allocates it, and tells you whether it fits on your GPU or will spill onto the CPU.
 - **`import`** turns a GGUF into an Ollama model in one step: it suggests a name, checks that your Ollama supports the architecture, imports every shard of a split model, avoids duplicating multi-GB files when it can, and loads the model once to prove it runs.
 
 ## Why this exists
@@ -82,6 +83,24 @@ Problems come with the command that fixes them, for example when the systemd ser
 
 `doctor` only reports. It never starts, stops or changes anything, and it never needs root.
 
+### Estimate memory before loading
+
+```console
+$ armillary estimate gemma4 --ctx 131072
+gemma4:latest (gemma4; layers: 8 full attention, 40 sliding window (1024 tokens))
+Context 131,072 tokens (trained up to 262,144), f16 cache, 1 parallel
+
+  Weights                6.87 GiB
+  KV cache               2.94 GiB
+  Compute (allowance)    1.25 GiB
+  Total                 11.06 GiB
+
+Navi 32 [Radeon RX 7700 XT / 7800 XT]: 12.0 GiB, of which 10.5 GiB is free for models (1.0 GiB kept free as headroom)
+ WARN 1.6 GiB would run on the CPU, which is much slower. Try a smaller context or --cache q8_0.
+```
+
+`--cache q8_0` or `q4_0` shows a quantized KV cache (`OLLAMA_KV_CACHE_TYPE`), and `--parallel N` one cache per parallel request (`OLLAMA_NUM_PARALLEL`). Without `--ctx` it uses the context Ollama would pick: the model's own `num_ctx`, or Ollama's default for your amount of VRAM.
+
 ### Import a model
 
 Preview first: `--dry-run` shows the plan and the Modelfile you would otherwise write by hand, and changes nothing.
@@ -132,6 +151,7 @@ For a split model (`-00001-of-00003.gguf`), pass any shard; all of them are impo
 - **Header-only GGUF parsing.** Metadata and tensor shapes sit at the start of the file, so a 30 GB model is inspected without reading its weights. Files are treated as untrusted input: no allocation is sized from a length the file claims.
 - **Server identification without root.** The Ollama API can't say who is serving or where the models live. `doctor` reads `/proc` (the owner of the listening socket is visible to every user) and asks `systemctl` about `ollama.service`.
 - **No duplicate model files.** Ollama normally stores its own copy of every imported file. When your own server uses a store on the same filesystem, `import` places the file there as a reflink (btrfs, XFS), which shares the disk blocks and takes no extra space, then confirms the server sees it before creating the model. Otherwise it uploads through the API as usual.
+- **Layer-by-layer memory estimates.** Modern models don't keep a full cache in every layer. Gemma's sliding-window layers remember only the last 1,024 tokens, and hybrid models such as Qwen3.5 replace most attention layers with a small fixed-size recurrent state. `estimate` follows llama.cpp's allocation rules for each layer, which Ollama uses to run GGUF models, and its numbers match llama.cpp's own buffer sizes exactly. The one part llama.cpp only measures at load time, the compute buffer, is shown as a labelled allowance.
 - **Architecture check.** Ollama doesn't publish which architectures it supports, but the names are compiled into its binary and libraries. A missing name is a strong hint that the version is too old.
 
 The reasoning behind these choices is recorded in [`docs/adr/`](docs/adr).
@@ -139,7 +159,7 @@ The reasoning behind these choices is recorded in [`docs/adr/`](docs/adr).
 ## Roadmap
 
 1. **Import helper (CLI)**: done.
-2. **Resource and tuning dashboard**: loaded models and their GPU/CPU split, KV cache size for a given context length against your VRAM, editing model parameters and recreating the model.
+2. **Resource and tuning dashboard** (in progress, as a KDE desktop app): loaded models with their GPU/CPU split and memory gauges, and a planner that estimates memory for any context length (done); editing model parameters and recreating the model, and starting a tuned `ollama serve` (next).
 3. **Chat and agent front end**: streaming chat over Ollama's API, later a UI for agent tool calls and approvals.
 4. **Fedora packaging**: COPR and possibly Flatpak.
 

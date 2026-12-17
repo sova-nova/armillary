@@ -3,6 +3,7 @@
 
 mod app;
 mod live;
+mod planner;
 mod status;
 
 use cxx_qt_lib::{QQmlApplicationEngine, QUrl};

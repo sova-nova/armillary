@@ -111,6 +111,27 @@ pub struct LocalModel {
     pub details: ModelDetails,
 }
 
+/// What `POST /api/show` says about an installed model.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct ModelShow {
+    /// GGUF metadata, keyed as in the file (`gemma4.block_count`, ...).
+    pub model_info: serde_json::Map<String, serde_json::Value>,
+    /// The Modelfile's PARAMETER lines, one `name value` pair per line.
+    pub parameters: String,
+    pub details: ModelDetails,
+}
+
+impl ModelShow {
+    /// A `PARAMETER` value set in the model's Modelfile, such as `num_ctx`.
+    pub fn parameter(&self, name: &str) -> Option<&str> {
+        self.parameters.lines().find_map(|line| {
+            let mut parts = line.split_whitespace();
+            (parts.next()? == name).then(|| parts.next()).flatten()
+        })
+    }
+}
+
 /// A model loaded in memory (`GET /api/ps`).
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -171,6 +192,19 @@ impl Client {
             models: Vec<LocalModel>,
         }
         Ok(self.get::<Tags>("api/tags").await?.models)
+    }
+
+    /// A model's GGUF metadata and Modelfile parameters (`POST /api/show`).
+    pub async fn show(&self, model: &str) -> Result<ModelShow, OllamaError> {
+        let response = self
+            .http
+            .post(self.endpoint("api/show"))
+            .json(&serde_json::json!({ "model": model }))
+            .send()
+            .await
+            .map_err(|e| self.request_error(e))?;
+        let response = Self::check(response).await?;
+        response.json().await.map_err(|e| self.request_error(e))
     }
 
     /// Models currently loaded in memory (`GET /api/ps`).

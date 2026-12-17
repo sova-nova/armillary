@@ -7,6 +7,7 @@ pub mod arch_support;
 pub mod blob;
 pub mod display;
 pub mod doctor;
+pub mod estimate;
 pub mod gguf;
 pub mod hardware;
 pub mod import;

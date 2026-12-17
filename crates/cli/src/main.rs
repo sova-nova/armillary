@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use armillary_core::arch_support::ArchSupport;
 use armillary_core::display;
 use armillary_core::doctor::{self, Level};
+use armillary_core::estimate::{self, CacheType, Fit};
 use armillary_core::gguf::GgufHeader;
 use armillary_core::import::{self, Done, Event, ImportOptions, ImportPlan, Verification};
 use armillary_core::model_info::{ModelInfo, format_parameter_count};
@@ -28,6 +29,23 @@ enum Command {
     },
     /// Check which Ollama server is answering, who runs it and where its models are
     Doctor {
+        /// Server address; overrides OLLAMA_HOST (default http://127.0.0.1:11434)
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Estimate the memory an installed model needs at a context size
+    Estimate {
+        /// Installed model name, e.g. gemma4 or gemma4:12b
+        model: String,
+        /// Context length in tokens (default: what Ollama would use)
+        #[arg(long, value_name = "TOKENS")]
+        ctx: Option<u64>,
+        /// KV cache type: f16, q8_0 or q4_0 (OLLAMA_KV_CACHE_TYPE)
+        #[arg(long, default_value = "f16", value_parser = parse_cache_type)]
+        cache: CacheType,
+        /// Requests served at once; each gets its own cache (OLLAMA_NUM_PARALLEL)
+        #[arg(long, default_value_t = 1)]
+        parallel: u64,
         /// Server address; overrides OLLAMA_HOST (default http://127.0.0.1:11434)
         #[arg(long)]
         host: Option<String>,
@@ -77,6 +95,13 @@ fn main() -> ExitCode {
     let result = match cli.command {
         Command::Inspect { file } => inspect(&file).map(|()| ExitCode::SUCCESS),
         Command::Doctor { host } => run_doctor(host),
+        Command::Estimate {
+            model,
+            ctx,
+            cache,
+            parallel,
+            host,
+        } => run_estimate(&model, ctx, cache, parallel, host),
         Command::Import {
             file,
             name,
@@ -428,6 +453,130 @@ fn confirm(question: &str) -> Result<bool, String> {
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
+}
+
+fn parse_cache_type(value: &str) -> Result<CacheType, String> {
+    CacheType::parse(value).ok_or_else(|| "expected f16, q8_0 or q4_0".to_owned())
+}
+
+fn run_estimate(
+    model: &str,
+    ctx: Option<u64>,
+    cache: CacheType,
+    parallel: u64,
+    host: Option<String>,
+) -> Result<ExitCode, String> {
+    let client = client(host)?;
+    let check = runtime()?
+        .block_on(estimate::check(&client, model, ctx, cache, parallel))
+        .map_err(|e| e.to_string())?;
+    let e = &check.estimate;
+    let l = &e.layers;
+
+    let mut kinds = Vec::new();
+    if l.full_attention > 0 {
+        kinds.push(format!("{} full attention", l.full_attention));
+    }
+    if l.sliding_window > 0 {
+        kinds.push(format!(
+            "{} sliding window ({} tokens)",
+            l.sliding_window,
+            l.window.unwrap_or(0)
+        ));
+    }
+    if l.recurrent > 0 {
+        kinds.push(format!("{} recurrent", l.recurrent));
+    }
+    if l.shared > 0 {
+        kinds.push(format!("{} sharing a cache", l.shared));
+    }
+    println!(
+        "{} ({}; layers: {})",
+        check.model,
+        check.architecture,
+        kinds.join(", ")
+    );
+    let source = match (ctx, check.modelfile_context) {
+        (Some(_), _) => "",
+        (None, Some(_)) => ", from the model's Modelfile",
+        (None, None) => ", Ollama's default for this GPU",
+    };
+    println!(
+        "Context {} tokens{source} (trained up to {}), {} cache, {} parallel",
+        thousands(e.context),
+        thousands(e.trained_context),
+        cache.name(),
+        parallel.max(1)
+    );
+    println!();
+    println!("  Weights              {:>6.2} GiB", gib(e.weights));
+    println!("  KV cache             {:>6.2} GiB", gib(e.kv_cache));
+    if e.recurrent_state > 0 {
+        println!("  Recurrent state      {:>6.2} GiB", gib(e.recurrent_state));
+    }
+    println!(
+        "  Compute (allowance)  {:>6.2} GiB",
+        gib(e.compute_allowance)
+    );
+    println!("  Total                {:>6.2} GiB", gib(e.total()));
+    println!();
+
+    match &check.gpu {
+        Some(gpu) => println!(
+            "{}: {:.1} GiB, of which {:.1} GiB is free for models ({:.1} GiB kept free as headroom)",
+            gpu.name,
+            gib(gpu.total),
+            gib(check.gpu_for_models),
+            gib(estimate::HEADROOM)
+        ),
+        None => println!("No GPU memory could be read; checking against RAM only."),
+    }
+    let verdict = match check.fit {
+        Fit::Gpu => format!("{} Fits on the GPU.", label(Level::Ok)),
+        Fit::Spills(bytes) => format!(
+            "{} {:.1} GiB would run on the CPU, which is much slower. Try a smaller context{}.",
+            label(Level::Warn),
+            gib(bytes),
+            if cache == CacheType::F16 {
+                " or --cache q8_0"
+            } else {
+                ""
+            }
+        ),
+        Fit::DoesNotFit => format!(
+            "{} Does not fit in GPU memory and RAM together.",
+            label(Level::Fail)
+        ),
+    };
+    println!("{verdict}");
+
+    if let Some(loaded) = &check.loaded {
+        println!();
+        println!(
+            "Loaded now at {} tokens; Ollama reports {:.2} GiB.",
+            thousands(loaded.context_length),
+            gib(loaded.size)
+        );
+        if check.ollama_undercounts() {
+            println!(
+                "      Ollama 0.40 leaves the full-attention cache of sliding-window models out of that figure."
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// 131072 → "131,072".
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn gib(bytes: u64) -> f64 {
