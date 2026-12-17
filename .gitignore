@@ -1,1 +1,39 @@
+# Rust build output
 /target
+
+# Secrets and local environment
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+credentials*.json
+
+# Claude Code: personal settings and notes (the shared CLAUDE.md is tracked)
+.claude/settings.local.json
+CLAUDE.local.md
+
+# Model files and local test data: large, and often under their own licenses.
+# Tests build GGUF bytes in memory instead of shipping real models.
+*.gguf
+*.safetensors
+*.bin
+/Modelfile
+/models/
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.kate-swp
+.*.kate-swp
+
+# OS files
+.directory
+.DS_Store
+
+# Scratch space for local experiments
+.scratch/
