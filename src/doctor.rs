@@ -76,7 +76,7 @@ pub enum StoreRole {
 }
 
 impl Store {
-    fn is(&self, role: StoreRole) -> bool {
+    pub fn is(&self, role: StoreRole) -> bool {
         self.roles.contains(&role)
     }
 }
@@ -612,7 +612,7 @@ mod tests {
 
     #[test]
     fn service_answering_while_your_models_are_elsewhere() {
-        // Problem #4 from the README: a reinstall re-enabled the service, which
+        // Problem #4 in CLAUDE.md: a reinstall re-enabled the service, which
         // uses a different store, so your imported model seems to vanish.
         let facts = Facts {
             server: answering("0.40.22", 0),
