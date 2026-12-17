@@ -146,7 +146,7 @@ pub async fn plan(
             files.push(planned_file(projector, true)?);
         }
         None => {
-            if let Some(found) = plan::projector_next_to(path) {
+            if let Some(found) = plan::projector_next_to(path).filter(|_| !info.is_projector) {
                 notes.push(format!(
                     "{} is next to this model. If it belongs to it and you want image input, add --mmproj {}",
                     found.display(),
