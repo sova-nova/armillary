@@ -321,32 +321,49 @@ pub enum StoreContents {
     Unreadable,
 }
 
-/// Counts the models in an Ollama store (files under `manifests/`).
+/// Counts the models in an Ollama store.
+///
+/// Each model has a manifest at `<dir>/<registry>/<namespace>/<model>/<tag>`.
+/// Ollama 0.40 added `manifests-v2/`, where manifests are symlinks into
+/// `blobs/`, next to the older `manifests/` of plain files; a store can hold
+/// both. Neither layout is documented, so this count is a best-effort
+/// cross-check, not something to fail on.
 pub fn store_contents(store: &Path) -> StoreContents {
     match fs::metadata(store) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return StoreContents::Unreadable,
         Err(_) => return StoreContents::Missing,
         Ok(_) => {}
     }
-    match count_files(&store.join("manifests")) {
-        Ok(n) => StoreContents::Models(n),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => StoreContents::Models(0),
-        Err(_) => StoreContents::Unreadable,
+    // Keyed by namespace/model/tag, so a model in both layouts counts once.
+    let mut models = HashSet::new();
+    for dir in ["manifests", "manifests-v2"] {
+        match collect_manifests(&store.join(dir), &mut Vec::new(), &mut models) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return StoreContents::Unreadable,
+        }
     }
+    StoreContents::Models(models.len())
 }
 
-fn count_files(dir: &Path) -> io::Result<usize> {
-    let mut count = 0;
+fn collect_manifests(
+    dir: &Path,
+    parts: &mut Vec<String>,
+    out: &mut HashSet<Vec<String>>,
+) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let kind = entry.file_type()?;
+        parts.push(entry.file_name().to_string_lossy().into_owned());
         if kind.is_dir() {
-            count += count_files(&entry.path())?;
-        } else if kind.is_file() {
-            count += 1;
+            collect_manifests(&entry.path(), parts, out)?;
+        } else if (kind.is_file() || kind.is_symlink()) && parts.len() == 4 {
+            // Drop the registry host, which differs between the layouts.
+            out.insert(parts[1..].to_vec());
         }
+        parts.pop();
     }
-    Ok(count)
+    Ok(())
 }
 
 /// Runs a command and returns stdout and stderr together, or `None` if it
@@ -464,13 +481,22 @@ mod tests {
     }
 
     #[test]
-    fn counts_models_in_store() {
+    fn counts_models_in_both_manifest_layouts() {
         let dir = std::env::temp_dir().join(format!("ldc-store-test-{}", std::process::id()));
-        let tag_dir = dir.join("manifests/registry.ollama.ai/library/gemma4");
-        fs::create_dir_all(&tag_dir).unwrap();
-        fs::write(tag_dir.join("latest"), "{}").unwrap();
-        fs::write(tag_dir.join("12b"), "{}").unwrap();
-        assert_eq!(store_contents(&dir), StoreContents::Models(2));
+        let v1 = dir.join("manifests/registry.ollama.ai/library/gemma4");
+        let v2 = dir.join("manifests-v2/ollama.com/library");
+        fs::create_dir_all(&v1).unwrap();
+        fs::create_dir_all(v2.join("DS-Q5")).unwrap();
+        fs::create_dir_all(v2.join("gemma4")).unwrap();
+        fs::create_dir_all(dir.join("blobs")).unwrap();
+        fs::write(dir.join("blobs/sha256-abc"), "{}").unwrap();
+        fs::write(v1.join("latest"), "{}").unwrap();
+        fs::write(v1.join("12b"), "{}").unwrap();
+        // v2 manifests are symlinks into blobs/; gemma4:latest is in both layouts.
+        std::os::unix::fs::symlink(dir.join("blobs/sha256-abc"), v2.join("DS-Q5/latest")).unwrap();
+        std::os::unix::fs::symlink(dir.join("blobs/sha256-abc"), v2.join("gemma4/latest")).unwrap();
+
+        assert_eq!(store_contents(&dir), StoreContents::Models(3));
         assert_eq!(store_contents(&dir.join("nope")), StoreContents::Missing);
         fs::remove_dir_all(&dir).unwrap();
     }
