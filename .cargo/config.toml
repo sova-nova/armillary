@@ -1,0 +1,4 @@
+# cxx-qt does not link with GNU ld.bfd, Fedora's default (ADR 0004).
+# Needs `lld` (sudo dnf install lld).
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
