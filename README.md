@@ -1,2 +1,154 @@
 # local-dashchat
-Application designed to run local models on nice frontend GUIs on linux, provide a dashboard for easy statistics viewing, and a harness frontend to easily tune parameters.
+
+**Import GGUF models into Ollama without the guesswork, and find out why they fail to load.**
+
+`ollama run` gave me a bare `500 Internal Server Error: unable to load model`. The real cause was hidden in the server log: my Ollama was too old to know the model's architecture. local-dashchat checks for that before you import, and tells you in plain words: *your Ollama is too old for this model, update it*.
+
+> **Status: early.** The command-line import helper works. A desktop app with a resource dashboard and chat comes next. Linux only for now; developed on Fedora KDE Plasma with Ollama 0.40.
+
+## What it does
+
+- **`inspect`** reads a GGUF file's header and shows what's inside (architecture, real parameter count, quantization, context length, chat template, split parts, vision projector) in milliseconds, without loading the model.
+- **`doctor`** tells you which Ollama server is answering, who runs it (your own `ollama serve`, the systemd service or another user), where its models are stored, and points out mix-ups, such as models sitting in a store the running server can't see.
+- **`import`** turns a GGUF into an Ollama model in one step: it suggests a name, checks that your Ollama supports the architecture, imports every shard of a split model, avoids duplicating multi-GB files when it can, and loads the model once to prove it runs.
+
+## Why this exists
+
+Generic chat front ends for Ollama are plentiful. Getting a model *into* Ollama is where the time goes:
+
+- **Which file do I download?** A Hugging Face repo lists a dozen quantizations, split shards and a mysterious `mmproj` file.
+- **A Modelfile is needed**, which nothing tells you until `ollama create` complains.
+- **Errors are opaque.** An unsupported architecture surfaces as a bare HTTP 500; the real reason is only in the server log.
+- **The wrong server can answer.** Reinstalling Ollama re-enabled its systemd service, which uses a different model store, so `ollama run` started downloading a library model instead of using the one just imported.
+- **File names lie.** A file named "35B" can hold 56 billion parameters; the tensor shapes tell the truth.
+
+local-dashchat handles each of these explicitly.
+
+## Install
+
+You need a Rust toolchain ([rustup](https://rustup.rs), or `sudo dnf install rustup && rustup-init` on Fedora) and Ollama.
+
+```sh
+cargo install --git https://github.com/sova-nova/local-dashchat
+```
+
+Or build from a clone and run it in place:
+
+```sh
+git clone https://github.com/sova-nova/local-dashchat
+cd local-dashchat
+cargo build --release
+./target/release/local-dashchat --help
+```
+
+## Usage
+
+### Look inside a model file
+
+```console
+$ local-dashchat inspect gemma4-coding-Q4_K_M.gguf
+File:            gemma4-coding-Q4_K_M.gguf
+File size:       6.87 GiB
+GGUF version:    3
+Name:            Gemma4 Coding Merged Fp16
+Architecture:    gemma4
+Parameters:      11.9B (labelled 12B)
+Quantization:    Q4_K_M
+Context length:  262144
+Chat template:   embedded
+Tensors:         667
+```
+
+### Check your Ollama setup
+
+```console
+$ local-dashchat doctor
+  OK   Ollama 0.40.22 is answering at http://127.0.0.1:11434
+ INFO  Server: your own `ollama serve` (pid 45476)
+ INFO  Model store: /home/you/.ollama/models (4 models)
+ INFO  `ollama` command: /usr/local/bin/ollama (0.40.22)
+ INFO  ollama.service is disabled and inactive
+```
+
+Problems come with the command that fixes them, for example when the systemd service answers instead of your own server:
+
+```
+ WARN  3 model(s) in your store /home/you/.ollama/models are not visible to the answering server
+       -> The systemd service is answering instead of your own server. Stop it with
+          `sudo systemctl disable --now ollama`, then start `ollama serve`
+```
+
+`doctor` only reports. It never starts, stops or changes anything, and it never needs root.
+
+### Import a model
+
+Preview first: `--dry-run` shows the plan and the Modelfile you would otherwise write by hand, and changes nothing.
+
+```console
+$ local-dashchat import gemma4-coding-Q4_K_M.gguf --dry-run
+Import plan
+  Name:          gemma4-coding-12b:q4_k_m
+  Model:         gemma4, 11.9B parameters, Q4_K_M, trained context 262144
+  Server:        Ollama 0.40.22
+  Architecture:  `gemma4` appears in the Ollama install
+  Files:
+    gemma4-coding-Q4_K_M.gguf  6.87 GiB
+      -> reflink into your store, or reuse it if already there (no extra space)
+  Disk:          up to 0.0 GiB copied, 207.7 GiB free
+
+Equivalent Modelfile:
+    # Create with: ollama create gemma4-coding-12b:q4_k_m -f Modelfile
+    FROM /home/you/models/gemma4-coding-Q4_K_M.gguf
+
+Dry run: nothing was changed.
+```
+
+Drop `--dry-run` to import. The model is created and then loaded once to check that it really runs. If your Ollama doesn't know the architecture, you hear about it before anything is uploaded:
+
+```
+ WARN  Ollama 0.12.10 does not mention the `gemma4` architecture anywhere, so it most likely cannot
+       run this model yet. Update Ollama first (re-run the install script, then restart `ollama serve`)
+```
+
+Useful options:
+
+| Option | What it does |
+|---|---|
+| `--name NAME` | Use your own name instead of the suggested `<model>-<size>:<quant>` |
+| `--mmproj FILE` | Import a vision projector with the model |
+| `--modelfile PATH` | Save the equivalent Modelfile |
+| `--force` | Replace a model with the same name |
+| `--yes` | Continue past warnings without asking |
+| `--link` | Allow hardlinks when the filesystem can't do reflinks |
+| `--no-verify` | Skip the test load |
+| `--host URL` | Talk to another server (otherwise `OLLAMA_HOST`, then `127.0.0.1:11434`) |
+
+For a split model (`-00001-of-00003.gguf`), pass any shard; all of them are imported.
+
+## How it works
+
+- **Header-only GGUF parsing.** Metadata and tensor shapes sit at the start of the file, so a 30 GB model is inspected without reading its weights. Files are treated as untrusted input: no allocation is sized from a length the file claims.
+- **Server identification without root.** The Ollama API can't say who is serving or where the models live. `doctor` reads `/proc` (the owner of the listening socket is visible to every user) and asks `systemctl` about `ollama.service`.
+- **No duplicate model files.** Ollama normally stores its own copy of every imported file. When your own server uses a store on the same filesystem, `import` places the file there as a reflink (btrfs, XFS), which shares the disk blocks and takes no extra space, then confirms the server sees it before creating the model. Otherwise it uploads through the API as usual.
+- **Architecture check.** Ollama doesn't publish which architectures it supports, but the names are compiled into its binary and libraries. A missing name is a strong hint that the version is too old.
+
+The reasoning behind these choices is recorded in [`docs/adr/`](docs/adr).
+
+## Roadmap
+
+1. **Import helper (CLI)**: done.
+2. **Resource and tuning dashboard**: loaded models and their GPU/CPU split, KV cache size for a given context length against your VRAM, editing model parameters and recreating the model.
+3. **Chat and agent front end**: streaming chat over Ollama's API, later a UI for agent tool calls and approvals.
+4. **Fedora packaging**: COPR and possibly Flatpak.
+
+## Contributing
+
+This is an early project and contributions are welcome. Issues are the best place to start: bug reports with the output of `local-dashchat doctor`, GGUF files that confuse it, or setups it doesn't handle. Before sending a pull request, please run:
+
+```sh
+cargo fmt && cargo clippy --all-targets && cargo test
+```
+
+## License
+
+[Apache-2.0](LICENSE)
