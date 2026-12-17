@@ -73,10 +73,16 @@ pub enum Method {
 impl Method {
     pub fn describe(self) -> &'static str {
         match self {
-            Method::Reflink => "reflink into your store (no extra space)",
-            Method::ReflinkOrUpload => "reflink if the filesystem allows, otherwise upload (copy)",
-            Method::Hardlink => "hardlink into your store (no extra space)",
-            Method::Upload => "upload to the server (full copy)",
+            Method::Reflink => {
+                "reflink into your store, or reuse it if already there (no extra space)"
+            }
+            Method::ReflinkOrUpload => {
+                "reflink if the filesystem allows, otherwise upload (copy); reused if already there"
+            }
+            Method::Hardlink => {
+                "hardlink into your store, or reuse it if already there (no extra space)"
+            }
+            Method::Upload => "upload to the server (full copy), unless it already has this file",
         }
     }
 
