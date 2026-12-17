@@ -67,6 +67,12 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    // Rust ignores SIGPIPE, so `local-dashchat doctor | head -1` would panic
+    // on the closed pipe. Restore the default: exit quietly, like other tools.
+    // SAFETY: called before any other thread exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Inspect { file } => inspect(&file).map(|()| ExitCode::SUCCESS),
