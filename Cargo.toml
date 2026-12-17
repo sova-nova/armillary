@@ -1,0 +1,9 @@
+[package]
+name = "local-dashchat"
+version = "0.1.0"
+edition = "2024"
+description = "Import, inspect and tune local LLMs for Ollama on Linux"
+license = "Apache-2.0"
+readme = "README.md"
+
+[dependencies]

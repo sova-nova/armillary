@@ -35,13 +35,14 @@ Build in this order. Each stage should be useful on its own.
    - Later: the UI for the owner's own agent loop, showing tool calls, approval prompts, and a context-usage meter.
 4. **Fedora packaging** (later): RPM spec or COPR repo, and possibly a Flatpak.
 
-## Tech direction (not decided)
+## Tech direction
 
-- Native KDE: C++ with Qt6/QML and Kirigami (matches the desktop; the owner already writes C++).
-- Faster prototyping: Python with Qt (PySide6), or Tauri.
-- Either way, talk to Ollama only through its HTTP API so the backend can be swapped later (Ollama also has an OpenAI-compatible endpoint at `/v1`).
-- GGUF metadata can be read directly from the file header; no need to load the model.
-- License: the owner prefers genuinely open source (OSI-approved). Pick a license early.
+- **Language: Rust** (decided). Library code in `src/lib.rs` and its modules, CLI in `src/main.rs`. Toolchain via rustup; run `cargo fmt`, `cargo clippy --all-targets` and `cargo test` before committing.
+- **License: Apache-2.0** (decided). Chosen for its patent grant and permissive terms; `license = "Apache-2.0"` in Cargo.toml, full text in `LICENSE`.
+- GUI toolkit for stage 2 is not decided. Rust options: cxx-qt (Qt/QML, closest to native KDE), Slint (check its license terms), Tauri, egui.
+- Talk to Ollama only through its HTTP API so the backend can be swapped later (Ollama also has an OpenAI-compatible endpoint at `/v1`).
+- GGUF metadata is read directly from the file header (`src/gguf.rs`); no need to load the model. Treat GGUF files as untrusted input: never allocate from a count or length the file claims without a limit.
+- Name: `local-dashchat` for now. The owner wants something short and simple if it changes.
 
 ## Working notes for Claude
 
