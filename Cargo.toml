@@ -1,12 +1,15 @@
-[package]
-name = "local-dashchat"
+[workspace]
+members = ["crates/core", "crates/cli"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Import, inspect and tune local LLMs for Ollama on Linux"
 license = "Apache-2.0"
-readme = "README.md"
+repository = "https://github.com/sova-nova/armillary"
 
-[dependencies]
+[workspace.dependencies]
+armillary-core = { path = "crates/core" }
 clap = { version = "4.6.10", features = ["derive"] }
 libc = "0.2.191"
 memchr = "2.8.4"

@@ -1,6 +1,6 @@
-# Project context (name TBD)
+# Armillary: project context
 
-An open-source desktop tool for running local LLMs through Ollama on Fedora Linux (KDE Plasma). It is meant to make importing, tuning and chatting with local models easier, and later to serve as the front end for the owner's own agent harness. The project name is undecided; pick one as the repo takes shape.
+An open-source desktop tool for running local LLMs through Ollama on Fedora Linux (KDE Plasma). It is meant to make importing, tuning and chatting with local models easier, and later to serve as the front end for the owner's own agent harness. The project is called **Armillary** (repo `sova-nova/armillary`, command `armillary`, app ID `io.github.sova_nova.Armillary`). An armillary sphere is a medieval instrument made of rings that models the heavens; the app is a frame that holds and measures your local models. The local checkout folder is still named `local-dashchat` on purpose, because Claude's memory for this project is keyed to that path.
 
 ## Why this exists
 
@@ -37,12 +37,11 @@ Build in this order. Each stage should be useful on its own.
 
 ## Tech direction
 
-- **Language: Rust** (decided). Library code in `src/lib.rs` and its modules, CLI in `src/main.rs`. Toolchain via rustup; run `cargo fmt`, `cargo clippy --all-targets` and `cargo test` before committing.
+- **Language: Rust** (decided). Cargo workspace: `crates/core` (`armillary-core`, all logic, no GUI dependency), `crates/cli` (`armillary-cli`, builds the `armillary` binary), and later `crates/gui`. Toolchain via rustup; run `cargo fmt`, `cargo clippy --all-targets` and `cargo test` before committing, and rebuild `target/release` after changes the owner will test.
 - **License: Apache-2.0** (decided). Chosen for its patent grant and permissive terms; `license = "Apache-2.0"` in Cargo.toml, full text in `LICENSE`.
-- GUI toolkit for stage 2 is not decided. Rust options: cxx-qt (Qt/QML, closest to native KDE), Slint (check its license terms), Tauri, egui.
+- **GUI: cxx-qt + QML + Kirigami** (decided, ADR 0004), dynamically linked against the system Qt. Needs the `lld` linker. The app may start/stop only Ollama servers it launched itself (ADR 0005).
 - Talk to Ollama only through its HTTP API so the backend can be swapped later (Ollama also has an OpenAI-compatible endpoint at `/v1`).
-- GGUF metadata is read directly from the file header (`src/gguf.rs`); no need to load the model. Treat GGUF files as untrusted input: never allocate from a count or length the file claims without a limit.
-- Name: `local-dashchat` for now. The owner wants something short and simple if it changes.
+- GGUF metadata is read directly from the file header (`crates/core/src/gguf.rs`); no need to load the model. Treat GGUF files as untrusted input: never allocate from a count or length the file claims without a limit.
 
 ## Working notes for Claude
 
@@ -54,7 +53,7 @@ Build in this order. Each stage should be useful on its own.
 
 ### Issue tracker
 
-Issues and specs live in GitHub Issues for sova-nova/local-dashchat, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+Issues and specs live in GitHub Issues for sova-nova/armillary, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 

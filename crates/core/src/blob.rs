@@ -109,7 +109,7 @@ pub fn place_in_store(
 /// place, so `target` never names a partial file. Returns `Ok(false)` if the
 /// filesystem cannot clone.
 fn reflink_into(src: &Path, dir: &Path, target: &Path) -> io::Result<bool> {
-    let tmp = dir.join(format!(".local-dashchat-{}.tmp", std::process::id()));
+    let tmp = dir.join(format!(".armillary-{}.tmp", std::process::id()));
     let source = File::open(src)?;
     let dest = File::create_new(&tmp)?;
     // SAFETY: both descriptors are open for the duration of the call, and

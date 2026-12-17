@@ -1,0 +1,14 @@
+//! Armillary's core: everything the CLI and the desktop app share.
+//!
+//! No GUI code lives here (ADR 0004), so the command-line tool builds
+//! without Qt and the logic can be tested on its own.
+
+pub mod arch_support;
+pub mod blob;
+pub mod display;
+pub mod doctor;
+pub mod gguf;
+pub mod import;
+pub mod model_info;
+pub mod ollama;
+pub mod system;

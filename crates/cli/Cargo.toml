@@ -1,0 +1,18 @@
+[package]
+name = "armillary-cli"
+description = "Import, inspect and tune local LLMs for Ollama on Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[[bin]]
+name = "armillary"
+path = "src/main.rs"
+
+[dependencies]
+armillary-core.workspace = true
+clap.workspace = true
+libc.workspace = true
+tokio.workspace = true

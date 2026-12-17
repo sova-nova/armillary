@@ -3,14 +3,14 @@ use std::io::{BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use armillary_core::arch_support::ArchSupport;
+use armillary_core::display;
+use armillary_core::doctor::{self, Level};
+use armillary_core::gguf::GgufHeader;
+use armillary_core::import::{self, Done, Event, ImportOptions, ImportPlan, Verification};
+use armillary_core::model_info::{ModelInfo, format_parameter_count};
+use armillary_core::ollama::{self, Client};
 use clap::{Parser, Subcommand};
-use local_dashchat::arch_support::ArchSupport;
-use local_dashchat::display;
-use local_dashchat::doctor::{self, Level};
-use local_dashchat::gguf::GgufHeader;
-use local_dashchat::import::{self, Done, Event, ImportOptions, ImportPlan, Verification};
-use local_dashchat::model_info::{ModelInfo, format_parameter_count};
-use local_dashchat::ollama::{self, Client};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -67,7 +67,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    // Rust ignores SIGPIPE, so `local-dashchat doctor | head -1` would panic
+    // Rust ignores SIGPIPE, so `armillary doctor | head -1` would panic
     // on the closed pipe. Restore the default: exit quietly, like other tools.
     // SAFETY: called before any other thread exists.
     unsafe {

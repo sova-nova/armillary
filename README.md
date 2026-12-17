@@ -1,10 +1,12 @@
-# local-dashchat
+# Armillary
 
 **Import GGUF models into Ollama without the guesswork, and find out why they fail to load.**
 
-`ollama run` gave me a bare `500 Internal Server Error: unable to load model`. The real cause was hidden in the server log: my Ollama was too old to know the model's architecture. local-dashchat checks for that before you import, and tells you in plain words: *your Ollama is too old for this model, update it*.
+`ollama run` gave me a bare `500 Internal Server Error: unable to load model`. The real cause was hidden in the server log: my Ollama was too old to know the model's architecture. Armillary checks for that before you import, and tells you in plain words: *your Ollama is too old for this model, update it*.
 
 > **Status: early.** The command-line import helper works. A desktop app with a resource dashboard and chat comes next. Linux only for now; developed on Fedora KDE Plasma with Ollama 0.40.
+
+*An armillary sphere is a medieval instrument of nested rings that models the heavens. Armillary is a frame around your local models: it shows what they are, measures what they need, and keeps them in order.*
 
 ## What it does
 
@@ -22,23 +24,23 @@ Generic chat front ends for Ollama are plentiful. Getting a model *into* Ollama 
 - **The wrong server can answer.** Reinstalling Ollama re-enabled its systemd service, which uses a different model store, so `ollama run` started downloading a library model instead of using the one just imported.
 - **File names lie.** A file named "35B" can hold 56 billion parameters; the tensor shapes tell the truth.
 
-local-dashchat handles each of these explicitly.
+Armillary handles each of these explicitly.
 
 ## Install
 
 You need a Rust toolchain ([rustup](https://rustup.rs), or `sudo dnf install rustup && rustup-init` on Fedora) and Ollama.
 
 ```sh
-cargo install --git https://github.com/sova-nova/local-dashchat
+cargo install --git https://github.com/sova-nova/armillary armillary-cli
 ```
 
 Or build from a clone and run it in place:
 
 ```sh
-git clone https://github.com/sova-nova/local-dashchat
-cd local-dashchat
+git clone https://github.com/sova-nova/armillary
+cd armillary
 cargo build --release
-./target/release/local-dashchat --help
+./target/release/armillary --help
 ```
 
 ## Usage
@@ -46,7 +48,7 @@ cargo build --release
 ### Look inside a model file
 
 ```console
-$ local-dashchat inspect gemma4-coding-Q4_K_M.gguf
+$ armillary inspect gemma4-coding-Q4_K_M.gguf
 File:            gemma4-coding-Q4_K_M.gguf
 File size:       6.87 GiB
 GGUF version:    3
@@ -62,7 +64,7 @@ Tensors:         667
 ### Check your Ollama setup
 
 ```console
-$ local-dashchat doctor
+$ armillary doctor
   OK   Ollama 0.40.22 is answering at http://127.0.0.1:11434
  INFO  Server: your own `ollama serve` (pid 45476)
  INFO  Model store: /home/you/.ollama/models (4 models)
@@ -85,7 +87,7 @@ Problems come with the command that fixes them, for example when the systemd ser
 Preview first: `--dry-run` shows the plan and the Modelfile you would otherwise write by hand, and changes nothing.
 
 ```console
-$ local-dashchat import gemma4-coding-Q4_K_M.gguf --dry-run
+$ armillary import gemma4-coding-Q4_K_M.gguf --dry-run
 Import plan
   Name:          gemma4-coding-12b:q4_k_m
   Model:         gemma4, 11.9B parameters, Q4_K_M, trained context 262144
@@ -143,7 +145,7 @@ The reasoning behind these choices is recorded in [`docs/adr/`](docs/adr).
 
 ## Contributing
 
-This is an early project and contributions are welcome. Issues are the best place to start: bug reports with the output of `local-dashchat doctor`, GGUF files that confuse it, or setups it doesn't handle. Before sending a pull request, please run:
+This is an early project and contributions are welcome. Issues are the best place to start: bug reports with the output of `armillary doctor`, GGUF files that confuse it, or setups it doesn't handle. Before sending a pull request, please run:
 
 ```sh
 cargo fmt && cargo clippy --all-targets && cargo test
