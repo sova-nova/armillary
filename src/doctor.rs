@@ -306,7 +306,8 @@ pub fn diagnose(facts: &Facts) -> Vec<Finding> {
         }
         ServerStatus::Unreachable(reason) => {
             let mut fix = "Start it with `ollama serve`".to_owned();
-            if facts.service.is_some() {
+            // Only point at the service if someone actually uses it.
+            if facts.service.as_ref().is_some_and(|s| s.is_enabled()) {
                 fix.push_str(", or the systemd service with `sudo systemctl start ollama`");
             }
             out.push(Finding::new(Level::Fail, reason.clone()).fix(fix));
@@ -676,7 +677,16 @@ mod tests {
         let fails = at(&findings, Level::Fail);
         assert_eq!(fails.len(), 1);
         let fix = fails[0].fix.as_deref().unwrap();
-        assert!(fix.contains("ollama serve") && fix.contains("systemctl start ollama"));
+        assert_eq!(fix, "Start it with `ollama serve`");
+
+        // Users who run the service are pointed at it too.
+        let with_service = Facts {
+            service: Some(service(true, "inactive")),
+            ..facts
+        };
+        let findings = diagnose(&with_service);
+        let fix = at(&findings, Level::Fail)[0].fix.clone().unwrap();
+        assert!(fix.contains("ollama serve") && fix.contains("sudo systemctl start ollama"));
     }
 
     #[test]
