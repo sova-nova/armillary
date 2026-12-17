@@ -49,3 +49,17 @@ Build in this order. Each stage should be useful on its own.
 - Verify Ollama API details and version-specific behavior against current docs before relying on them; Ollama changes quickly.
 - Prefer small, reviewable steps and explain trade-offs.
 - Never assume Ollama runs as a systemd service on this machine.
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs live in GitHub Issues for sova-nova/local-dashchat, managed with the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default vocabulary: `needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`. See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one `GLOSSARY.md` and `docs/adr/` at the repo root, created lazily. See `docs/agents/domain.md`.
