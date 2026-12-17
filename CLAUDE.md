@@ -8,7 +8,7 @@ The owner wants a nicer front end for local models than `ollama run` in a termin
 
 ## Problems hit while setting up (the features should prevent these)
 
-1. **Didn't know what to download from a Hugging Face repo.** A single `.gguf` is usually enough; cloning pulls every quant. Exceptions: vision models need a separate `mmproj` file, and split models (`-00001-of-0000N.gguf`) must be merged with `llama-gguf-split --merge` before Ollama can import them.
+1. **Didn't know what to download from a Hugging Face repo.** A single `.gguf` is usually enough; cloning pulls every quant. Exceptions: vision models need a separate `mmproj` file, and split models (`-00001-of-0000N.gguf`) come as several files. Older Ollama versions needed them merged with `llama-gguf-split --merge` first; current Ollama imports all shards directly as long as they keep their original file names (`import` does this).
 2. **Didn't know a Modelfile was needed.** Ollama can't use a bare `.gguf`. You write a Modelfile (`FROM ./file.gguf`), then run `ollama create <name> -f Modelfile`. The name is any local label; Ollama does not check that it matches the model.
 3. **Opaque 500 error.** `ollama run gemma4` returned only `500 Internal Server Error: unable to load model: <blob path>`. The real cause was only visible in the server log (`OLLAMA_DEBUG=1 ollama serve`): `unknown model architecture: 'gemma4'`. Ollama 0.12.10 didn't support the architecture; updating Ollama fixed it. The GGUF itself was valid (Gemma4 coding merge, 12B, Q4_K_M, 6.86 GiB).
 4. **Reinstalling silently changed which server answered.** The installer re-enabled the systemd service, which uses a different model store, so `ollama run gemma4` started "pulling manifest" (downloading the official library model) instead of using the imported one. Fix: disable the service and go back to the manual `ollama serve`.
@@ -19,7 +19,7 @@ The owner wants a nicer front end for local models than `ollama run` in a termin
 
 Build in this order. Each stage should be useful on its own.
 
-1. **GGUF import helper** (first milestone, start as a CLI)
+1. **GGUF import helper** (first milestone, a CLI). Done: `inspect`, `doctor` and `import`.
    - Read GGUF metadata: architecture, parameter size, quant/file type, trained context length, whether a chat template is embedded.
    - Detect split files and multimodal models that need an `mmproj` file.
    - Check the installed Ollama version, and warn when the architecture may be unsupported (point the user to update instead of a bare 500).
