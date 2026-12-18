@@ -3,6 +3,7 @@ use cxx_qt_build::{CxxQtBuilder, QmlModule};
 fn main() {
     let builder =
         CxxQtBuilder::new_qml_module(QmlModule::new("io.github.sova_nova.armillary").qml_files([
+            "qml/ChatPage.qml",
             "qml/Main.qml",
             "qml/MemoryBar.qml",
             "qml/PlanPage.qml",
@@ -16,6 +17,7 @@ fn main() {
         .cpp_file("cpp/app.cpp")
         .files([
             "src/app.rs",
+            "src/chat.rs",
             "src/control.rs",
             "src/live.rs",
             "src/planner.rs",

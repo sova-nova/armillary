@@ -38,6 +38,10 @@ Kirigami.ApplicationWindow {
         id: server
     }
 
+    Chat {
+        id: chat
+    }
+
     // ── Quitting stops Armillary's own server (ADR 0005) ──
     readonly property bool ownServer: ["starting", "running", "stopping"].includes(server.state)
     property bool quitting: false
@@ -93,7 +97,7 @@ Kirigami.ApplicationWindow {
         planner.parallel = e.parallel
     }
 
-    property string currentPage: "overview"
+    property string currentPage: "chat"
 
     function showOverview() {
         currentPage = "overview"
@@ -123,6 +127,13 @@ Kirigami.ApplicationWindow {
         planner.reload()
     }
 
+    function showChat() {
+        currentPage = "chat"
+        pageStack.clear()
+        pageStack.push(chatPage, { chat: chat, server: server })
+        chat.refresh()
+    }
+
     function showServer() {
         currentPage = "server"
         pageStack.clear()
@@ -136,6 +147,13 @@ Kirigami.ApplicationWindow {
         collapsed: !root.wideScreen
         showHeaderWhenCollapsed: true
         actions: [
+            Kirigami.Action {
+                text: "Chat"
+                icon.name: "dialog-messages"
+                checkable: true
+                checked: root.currentPage === "chat"
+                onTriggered: root.showChat()
+            },
             Kirigami.Action {
                 text: "Overview"
                 icon.name: "view-list-details"
@@ -182,13 +200,19 @@ Kirigami.ApplicationWindow {
         ServerPage {}
     }
 
+    Component {
+        id: chatPage
+        ChatPage {}
+    }
+
     readonly property var snap: JSON.parse(live.snapshot)
     readonly property var models: snap.models ?? []
     readonly property var gpus: snap.gpus ?? []
     readonly property real modelsInVram: models.reduce((sum, m) => sum + m.sizeVram, 0)
     readonly property real modelsInRam: models.reduce((sum, m) => sum + m.size - m.sizeVram, 0)
 
-    pageStack.initialPage: overviewPage
+    // Chat opens first; the Overview is one click away.
+    Component.onCompleted: showChat()
 
     Component {
         id: overviewPage

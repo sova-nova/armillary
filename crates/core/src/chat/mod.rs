@@ -263,6 +263,32 @@ pub fn title_from(text: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// Prepares an answer for a Markdown view. Models end lines with a single
+/// newline and expect a line break, but CommonMark joins such lines into
+/// one paragraph ("1 2 3"). Each one becomes a hard break (two trailing
+/// spaces), except inside fenced code, which keeps its lines anyway.
+pub fn markdown_with_line_breaks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    let mut in_fence = false;
+    let mut lines = text.split('\n').peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        out.push_str(line);
+        let Some(next) = lines.peek() else {
+            break;
+        };
+        let breaks = !in_fence && !line.trim().is_empty() && !next.trim().is_empty();
+        if breaks && !line.ends_with("  ") {
+            out.push_str("  ");
+        }
+        out.push('\n');
+    }
+    out
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -440,6 +466,19 @@ mod tests {
         assert!(!json.contains("thinking_ms"));
         let back: Conversation = serde_json::from_str(&json).unwrap();
         assert_eq!(back, c);
+    }
+
+    #[test]
+    fn keeps_single_line_breaks_outside_code() {
+        assert_eq!(markdown_with_line_breaks("1\n2\n3"), "1  \n2  \n3");
+        // Paragraph breaks stay as they are.
+        assert_eq!(markdown_with_line_breaks("a\n\nb"), "a\n\nb");
+        // Code keeps its lines without help, and must not gain spaces.
+        assert_eq!(
+            markdown_with_line_breaks("see:\n```\nx = 1\ny = 2\n```\nend"),
+            "see:  \n```\nx = 1\ny = 2\n```  \nend"
+        );
+        assert_eq!(markdown_with_line_breaks(""), "");
     }
 
     #[test]

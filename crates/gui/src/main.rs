@@ -2,6 +2,7 @@
 //! (ADR 0004).
 
 mod app;
+mod chat;
 mod control;
 mod live;
 mod planner;
