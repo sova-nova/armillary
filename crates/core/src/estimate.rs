@@ -237,7 +237,65 @@ pub async fn check(
         .iter()
         .find(|m| m.name == wanted || m.name == model)
         .ok_or_else(|| CheckError::NotInstalled(model.to_owned()))?;
+    let modelfile_context = show.parameter("num_ctx").and_then(|v| v.parse().ok());
+    let input = Input {
+        model: entry.name.clone(),
+        model_info: show.model_info,
+        weights: entry.size,
+        modelfile_context,
+    };
+    finish(input, running, gpus, num_ctx, cache_type, parallel)
+}
 
+/// Like [`check`], for a model that isn't installed yet: `model_info` is
+/// its GGUF metadata ([`crate::gguf::GgufHeader::model_info`]) and
+/// `weights` the size of its files. Without a server, memory in use by
+/// loaded models can't be known, so the estimate assumes none are.
+pub async fn check_gguf(
+    client: Option<&Client>,
+    name: &str,
+    model_info: Map<String, Value>,
+    weights: u64,
+    num_ctx: Option<u64>,
+    cache_type: CacheType,
+    parallel: u64,
+) -> Result<Check, CheckError> {
+    let running = match client {
+        Some(client) => client.running_models().await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let input = Input {
+        model: name.to_owned(),
+        model_info,
+        weights,
+        modelfile_context: None,
+    };
+    finish(
+        input,
+        running,
+        hardware::gpus().await,
+        num_ctx,
+        cache_type,
+        parallel,
+    )
+}
+
+/// What [`finish`] needs to know about the model itself.
+struct Input {
+    model: String,
+    model_info: Map<String, Value>,
+    weights: u64,
+    modelfile_context: Option<u64>,
+}
+
+fn finish(
+    input: Input,
+    running: Vec<RunningModel>,
+    gpus: Vec<GpuMemory>,
+    num_ctx: Option<u64>,
+    cache_type: CacheType,
+    parallel: u64,
+) -> Result<Check, CheckError> {
     let gpu = gpus.into_iter().next();
     let total_vram = gpu.as_ref().map_or(0, |g| g.total);
     let in_models: u64 = running.iter().map(|m| m.size_vram.min(m.size)).sum();
@@ -250,42 +308,41 @@ pub async fn check(
             .map(|m| m.size.saturating_sub(m.size_vram))
             .sum::<u64>();
 
-    let modelfile_context = show.parameter("num_ctx").and_then(|v| v.parse().ok());
     let server_default_context = ollama_default_context(total_vram);
     let settings = Settings {
         num_ctx: num_ctx
-            .or(modelfile_context)
+            .or(input.modelfile_context)
             .unwrap_or(server_default_context),
         cache_type,
         parallel,
     };
-    let estimate = estimate(&show.model_info, entry.size, settings).map_err(|source| {
+    let estimate = estimate(&input.model_info, input.weights, settings).map_err(|source| {
         CheckError::Estimate {
-            model: model.to_owned(),
+            model: input.model.clone(),
             source,
         }
     })?;
     let fit = fit(estimate.total(), gpu_for_models, ram_available);
-    let architecture = show
+    let architecture = input
         .model_info
         .get("general.architecture")
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    let loaded = running.into_iter().find(|m| m.name == entry.name);
+    let loaded = running.into_iter().find(|m| m.name == input.model);
 
     Ok(Check {
-        model: entry.name.clone(),
+        model: input.model,
         architecture,
         estimate,
-        modelfile_context,
+        modelfile_context: input.modelfile_context,
         server_default_context,
         gpu,
         gpu_for_models,
         ram_available,
         fit,
         loaded,
-        model_info: show.model_info,
+        model_info: input.model_info,
     })
 }
 
@@ -707,6 +764,42 @@ mod tests {
         )
         .unwrap();
         assert_eq!(q8.kv_cache, GIB * 2 * 34 / 64);
+    }
+
+    #[tokio::test]
+    async fn checks_a_gguf_file_before_it_is_installed() {
+        let info = fixture("gemma4");
+        let check = check_gguf(
+            None,
+            "new:latest",
+            info.clone(),
+            7 * GIB,
+            None,
+            CacheType::F16,
+            1,
+        )
+        .await
+        .unwrap();
+        // Without a Modelfile, Ollama's default for this GPU applies.
+        assert_eq!(check.estimate.context, check.server_default_context);
+        assert_eq!(check.modelfile_context, None);
+        assert_eq!(check.architecture, "gemma4");
+        assert!(check.loaded.is_none());
+        let direct = estimate(&info, 7 * GIB, settings(check.server_default_context)).unwrap();
+        assert_eq!(check.estimate.total(), direct.total());
+
+        let at_32k = check_gguf(
+            None,
+            "new:latest",
+            info,
+            7 * GIB,
+            Some(32768),
+            CacheType::F16,
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(at_32k.estimate.context, 32768);
     }
 
     #[test]

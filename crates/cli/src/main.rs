@@ -430,8 +430,16 @@ fn print_event(event: Event) {
             };
             eprintln!("  {file}: {how}");
         }
-        Event::Uploading { file, size } => {
-            eprintln!("  Uploading {file} ({:.1} GiB)...", gib(size))
+        Event::Uploading { file, done, total } => {
+            let percent = (done * 100).checked_div(total).unwrap_or(100);
+            if tty {
+                eprint!("\r  Uploading {file} ({:.1} GiB)  {percent:3}%", gib(total));
+                if done >= total {
+                    eprintln!();
+                }
+            } else if done == 0 {
+                eprintln!("  Uploading {file} ({:.1} GiB)...", gib(total));
+            }
         }
         Event::Creating(status) => eprintln!("  Ollama: {status}"),
         Event::Verifying => eprintln!("  Loading the model once to check it runs..."),

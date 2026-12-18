@@ -109,6 +109,36 @@ impl Value {
             _ => None,
         }
     }
+
+    /// The value as JSON. A float that JSON can't hold (NaN, infinity)
+    /// and an array whose items were skipped become `null`.
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::Value as J;
+        match self {
+            Value::U8(v) => J::from(*v),
+            Value::I8(v) => J::from(*v),
+            Value::U16(v) => J::from(*v),
+            Value::I16(v) => J::from(*v),
+            Value::U32(v) => J::from(*v),
+            Value::I32(v) => J::from(*v),
+            Value::U64(v) => J::from(*v),
+            Value::I64(v) => J::from(*v),
+            // Through the shortest decimal that reads back as the same
+            // f32, so 1e-6 stays 1e-6 rather than 9.99999997e-7, as
+            // Ollama shows it.
+            Value::F32(v) => v
+                .to_string()
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map_or(J::Null, J::Number),
+            Value::F64(v) => serde_json::Number::from_f64(*v).map_or(J::Null, J::Number),
+            Value::Bool(v) => J::Bool(*v),
+            Value::String(v) => J::String(v.clone()),
+            Value::Array(a) if a.items.is_empty() && a.len > 0 => J::Null,
+            Value::Array(a) => J::Array(a.items.iter().map(Value::to_json).collect()),
+        }
+    }
 }
 
 /// Describes one tensor. The data itself is not read.
@@ -202,6 +232,17 @@ impl GgufHeader {
     /// Looks up a metadata value by key.
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.metadata.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    /// The metadata as JSON, keyed as in the file, which is also how
+    /// Ollama's `/api/show` reports it as `model_info`. Arrays too long to
+    /// keep (such as the tokenizer vocabulary) become `null`, as they do
+    /// there.
+    pub fn model_info(&self) -> serde_json::Map<String, serde_json::Value> {
+        self.metadata
+            .iter()
+            .map(|(key, value)| (key.clone(), value.to_json()))
+            .collect()
     }
 
     /// Total number of weights across all tensors.
@@ -436,6 +477,49 @@ pub(crate) mod tests {
         assert_eq!(types.len, 1000);
         assert!(types.items.is_empty());
         assert_eq!(h.get("after").unwrap().as_str(), Some("still parsed"));
+    }
+
+    #[test]
+    fn metadata_converts_to_json_like_ollama_shows_it() {
+        let mut short = Vec::new();
+        short.extend(5u32.to_le_bytes()); // element type: i32
+        short.extend(2u64.to_le_bytes());
+        short.extend(8i32.to_le_bytes());
+        short.extend(4i32.to_le_bytes());
+
+        let mut long = Vec::new();
+        long.extend(5u32.to_le_bytes());
+        long.extend(1000u64.to_le_bytes());
+        for i in 0..1000i32 {
+            long.extend(i.to_le_bytes());
+        }
+
+        let bytes = Builder::default()
+            .str_kv("general.architecture", "gemma4")
+            .u32_kv("gemma4.block_count", 48)
+            .raw_kv("gemma4.attention.head_count_kv", 9, &short)
+            .raw_kv("tokenizer.ggml.token_type", 9, &long)
+            .raw_kv("gemma4.rope.freq_base", 6, &10000f32.to_le_bytes())
+            .raw_kv(
+                "gemma4.attention.layer_norm_rms_epsilon",
+                6,
+                &1e-6f32.to_le_bytes(),
+            )
+            .raw_kv("gemma4.bad_float", 6, &f32::NAN.to_le_bytes())
+            .build();
+
+        let info = parse(&bytes).unwrap().model_info();
+        assert_eq!(info["general.architecture"], "gemma4");
+        assert_eq!(info["gemma4.block_count"], 48);
+        assert_eq!(
+            info["gemma4.attention.head_count_kv"],
+            serde_json::json!([8, 4])
+        );
+        // Skipped, as /api/show leaves out the vocabulary.
+        assert!(info["tokenizer.ggml.token_type"].is_null());
+        assert_eq!(info["gemma4.rope.freq_base"], 10000.0);
+        assert_eq!(info["gemma4.attention.layer_norm_rms_epsilon"], 1e-6);
+        assert!(info["gemma4.bad_float"].is_null());
     }
 
     #[test]

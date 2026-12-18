@@ -39,7 +39,9 @@ impl fmt::Display for BlobDigest {
 }
 
 /// Hashes a file, calling `progress` with the number of bytes read so far.
-pub fn sha256_file(path: &Path, mut progress: impl FnMut(u64)) -> io::Result<BlobDigest> {
+/// When `progress` returns false, hashing stops with an `Interrupted`
+/// error, so a cancelled import doesn't read the rest of a large file.
+pub fn sha256_file(path: &Path, mut progress: impl FnMut(u64) -> bool) -> io::Result<BlobDigest> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0; HASH_CHUNK];
@@ -51,7 +53,12 @@ pub fn sha256_file(path: &Path, mut progress: impl FnMut(u64)) -> io::Result<Blo
         }
         hasher.update(&buf[..n]);
         done += n as u64;
-        progress(done);
+        if !progress(done) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "hashing was stopped",
+            ));
+        }
     }
     let hex = hasher
         .finalize()
@@ -201,12 +208,31 @@ mod tests {
     }
 
     #[test]
+    fn hashing_stops_when_told() {
+        let dir = temp_dir("hash-stop");
+        let file = dir.join("big");
+        fs::write(&file, vec![0u8; HASH_CHUNK * 3]).unwrap();
+        let mut calls = 0;
+        let err = sha256_file(&file, |_| {
+            calls += 1;
+            false
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
     fn hashes_files_like_sha256sum() {
         let dir = temp_dir("hash");
         let file = dir.join("f");
         fs::write(&file, "hello\n").unwrap();
         let mut seen = 0;
-        let digest = sha256_file(&file, |n| seen = n).unwrap();
+        let digest = sha256_file(&file, |n| {
+            seen = n;
+            true
+        })
+        .unwrap();
         assert_eq!(
             digest.to_string(),
             "sha256:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03"
@@ -226,7 +252,7 @@ mod tests {
         fs::create_dir_all(&blobs).unwrap();
         let src = dir.join("model.gguf");
         fs::write(&src, "GGUF data").unwrap();
-        let digest = sha256_file(&src, |_| {}).unwrap();
+        let digest = sha256_file(&src, |_| true).unwrap();
         let target = blobs.join(digest.file_name());
 
         let support = reflink_support(&dir);
@@ -259,7 +285,7 @@ mod tests {
         fs::create_dir_all(&blobs).unwrap();
         let src = dir.join("model.gguf");
         fs::write(&src, "x").unwrap();
-        let digest = sha256_file(&src, |_| {}).unwrap();
+        let digest = sha256_file(&src, |_| true).unwrap();
         if reflink_support(&dir) == ReflinkSupport::No {
             assert_eq!(place_in_store(&src, &blobs, &digest, false).unwrap(), None);
         }

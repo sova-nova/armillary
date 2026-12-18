@@ -19,6 +19,7 @@ use crate::doctor::{self, Facts, Level, ServerOwner, ServerStatus, StoreRole};
 use crate::gguf::GgufHeader;
 use crate::model_info::ModelInfo;
 use crate::ollama::{Client, CreateRequest, OllamaError};
+use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, Default)]
 pub struct ImportOptions {
@@ -36,6 +37,9 @@ pub struct ImportOptions {
 pub struct ImportPlan {
     pub name: String,
     pub info: ModelInfo,
+    /// The first shard's metadata, keyed as `/api/show` reports it, for
+    /// estimating memory before the model exists.
+    pub metadata: Map<String, Value>,
     pub files: Vec<PlannedFile>,
     pub modelfile: String,
     pub server_version: Option<String>,
@@ -115,7 +119,7 @@ pub async fn plan(
         .first()
         .cloned()
         .unwrap_or_else(|| path.to_path_buf());
-    let info = read_info(&first)?;
+    let (info, metadata) = read_header(&first)?;
     if info.is_projector {
         blockers.push(
             "This file is a vision projector (mmproj), not a model. Import the model file and pass this one with --mmproj"
@@ -261,6 +265,7 @@ pub async fn plan(
     Ok(ImportPlan {
         name,
         info,
+        metadata,
         files,
         modelfile,
         server_version,
@@ -274,10 +279,14 @@ pub async fn plan(
 }
 
 fn read_info(path: &Path) -> Result<ModelInfo, String> {
+    read_header(path).map(|(info, _)| info)
+}
+
+fn read_header(path: &Path) -> Result<(ModelInfo, Map<String, Value>), String> {
     let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", display::path(path)))?;
     let header = GgufHeader::read(BufReader::new(file))
         .map_err(|e| format!("cannot read {}: {e}", display::path(path)))?;
-    Ok(ModelInfo::from_header(&header, path))
+    Ok((ModelInfo::from_header(&header, path), header.model_info()))
 }
 
 fn planned_file(path: &Path, is_projector: bool) -> Result<PlannedFile, String> {
@@ -344,9 +353,21 @@ fn choose_method(file: &Path, blobs: Option<&Path>, allow_hardlink: bool) -> Met
 /// Progress reported while importing.
 #[derive(Debug, Clone)]
 pub enum Event {
-    Hashing { file: String, done: u64, total: u64 },
-    Placed { file: String, how: Done },
-    Uploading { file: String, size: u64 },
+    Hashing {
+        file: String,
+        done: u64,
+        total: u64,
+    },
+    Placed {
+        file: String,
+        how: Done,
+    },
+    /// Copying a file to the server, starting at `done` 0.
+    Uploading {
+        file: String,
+        done: u64,
+        total: u64,
+    },
     Creating(String),
     Verifying,
 }
@@ -377,6 +398,13 @@ pub enum Verification {
 }
 
 /// Carries out a plan. Call only when the plan has no blockers.
+///
+/// Dropping the returned future cancels the import, which is safe until
+/// [`Event::Creating`] is reported: hashing stops at its next chunk, an
+/// upload is cut off (the server drops the partial file), and nothing is
+/// recorded as a model. A file already reflinked or hardlinked into the
+/// store stays there unused, costing no space, and Ollama prunes it the
+/// next time it starts.
 pub async fn execute(
     plan: &ImportPlan,
     options: &ImportOptions,
@@ -439,9 +467,9 @@ async fn hash(
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let path = file.path.clone();
     let task = tokio::task::spawn_blocking(move || {
-        blob::sha256_file(&path, |done| {
-            let _ = tx.send(done);
-        })
+        // Once the import is dropped (cancelled), nobody receives, and
+        // hashing stops at the next chunk.
+        blob::sha256_file(&path, |done| tx.send(done).is_ok())
     });
     let mut last_percent = None;
     while let Some(done) = rx.recv().await {
@@ -500,12 +528,32 @@ async fn put_on_server(
     }
     report(Event::Uploading {
         file: file.file_name.clone(),
-        size: file.size,
+        done: 0,
+        total: file.size,
     });
-    client
-        .upload_blob(&digest_text, &file.path)
-        .await
-        .map_err(|e| format!("uploading {} failed: {e}", file.file_name))?;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let upload = client.upload_blob(&digest_text, &file.path, move |done| {
+        let _ = tx.send(done);
+    });
+    tokio::pin!(upload);
+    let mut last_percent = 0;
+    let result = loop {
+        tokio::select! {
+            result = &mut upload => break result,
+            Some(done) = rx.recv() => {
+                let percent = (done * 100).checked_div(file.size).unwrap_or(100);
+                if percent != last_percent {
+                    last_percent = percent;
+                    report(Event::Uploading {
+                        file: file.file_name.clone(),
+                        done,
+                        total: file.size,
+                    });
+                }
+            }
+        }
+    };
+    result.map_err(|e| format!("uploading {} failed: {e}", file.file_name))?;
     Ok(Done::Uploaded)
 }
 
@@ -557,6 +605,7 @@ mod tests {
                 split: None,
                 is_projector: false,
             },
+            metadata: Map::new(),
             files: vec![],
             modelfile: String::new(),
             server_version: Some("0.12.10".into()),

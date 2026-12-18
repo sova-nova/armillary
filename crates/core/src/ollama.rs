@@ -22,6 +22,8 @@ const LONG_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Unloading frees memory and returns quickly, but the server finishes any
 /// request still running on the model first.
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+/// How much of a file an upload sends at a time.
+const UPLOAD_CHUNK: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OllamaError {
@@ -367,23 +369,41 @@ impl Client {
 
     /// Uploads a file as a blob (`POST /api/blobs/<digest>`). The server
     /// checks the bytes against the digest and rejects a mismatch.
+    /// `progress` gets the number of bytes read so far.
     pub async fn upload_blob(
         &self,
         digest: &str,
         path: &std::path::Path,
+        progress: impl Fn(u64) + Send + Sync + 'static,
     ) -> Result<(), OllamaError> {
+        use tokio::io::AsyncReadExt;
         let file = tokio::fs::File::open(path)
             .await
             .map_err(|e| OllamaError::Request {
                 url: crate::display::path(path),
                 reason: e.to_string(),
             })?;
+        // The file goes out in chunks, so the bytes read can be reported.
+        let chunks = futures_util::stream::try_unfold(
+            (file, 0u64, progress),
+            |(mut file, done, progress)| async move {
+                let mut buf = vec![0u8; UPLOAD_CHUNK];
+                let n = file.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok::<_, std::io::Error>(None);
+                }
+                buf.truncate(n);
+                let done = done + n as u64;
+                progress(done);
+                Ok(Some((bytes::Bytes::from(buf), (file, done, progress))))
+            },
+        );
         let url = self.endpoint(&format!("api/blobs/{digest}"));
         let response = self
             .http
             .post(url)
             .timeout(LONG_TIMEOUT)
-            .body(reqwest::Body::from(file))
+            .body(reqwest::Body::wrap_stream(chunks))
             .send()
             .await
             .map_err(|e| self.request_error(e))?;
