@@ -1,5 +1,6 @@
-//! The "Plan a model" page: estimates memory for an installed model at
-//! the context, cache type and parallel count the user picks.
+//! The memory estimate on the "Tune a model" page: estimates memory for
+//! an installed model at the context, cache type and parallel count the
+//! user picks.
 //!
 //! QML sets the inputs; every change asks the worker for a new estimate.
 //! The worker keeps only the newest request, so dragging the slider does

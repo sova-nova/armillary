@@ -289,7 +289,7 @@ Kirigami.Page {
                     text: "Plan"
                     QQC2.ToolTip.text: "See what a longer context would cost in memory"
                     QQC2.ToolTip.visible: hovered
-                    onClicked: applicationWindow().showPlanner(page.conversation.model, page.meter.limit * 2)
+                    onClicked: applicationWindow().showTuner(page.conversation.model, page.meter.limit * 2)
                 }
             }
 

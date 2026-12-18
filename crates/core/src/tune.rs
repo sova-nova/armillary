@@ -61,7 +61,7 @@ pub const SPECS: &[Spec] = &[
         ollama_default: None,
         gguf_default: None,
         advanced: false,
-        help: "How many tokens the model can see at once. More context needs more memory; see the planner for what fits.",
+        help: "How many tokens the model can see at once. More context needs more memory; the estimate at the top shows what fits.",
     },
     Spec {
         name: "temperature",

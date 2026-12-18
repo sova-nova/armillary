@@ -6,7 +6,7 @@ fn main() {
             "qml/ChatPage.qml",
             "qml/Main.qml",
             "qml/MemoryBar.qml",
-            "qml/PlanPage.qml",
+            "qml/MemoryPanel.qml",
             "qml/SegmentBar.qml",
             "qml/ServerPage.qml",
             "qml/TunePage.qml",

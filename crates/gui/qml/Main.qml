@@ -137,18 +137,6 @@ Kirigami.ApplicationWindow {
         pageStack.push(overviewPage)
     }
 
-    function showPlanner(model, context) {
-        if (model) {
-            planner.model = model
-            planner.context = context ?? 0
-        }
-        currentPage = "plan"
-        syncPlannerToServer()
-        pageStack.clear()
-        pageStack.push(planPage, { planner: planner })
-        planner.reload()
-    }
-
     function showTuner(model, context) {
         currentPage = "tune"
         syncPlannerToServer()
@@ -194,13 +182,6 @@ Kirigami.ApplicationWindow {
                 onTriggered: root.showOverview()
             },
             Kirigami.Action {
-                text: "Plan a model"
-                icon.name: "view-statistics"
-                checkable: true
-                checked: root.currentPage === "plan"
-                onTriggered: root.showPlanner("")
-            },
-            Kirigami.Action {
                 text: "Tune a model"
                 icon.name: "configure"
                 checkable: true
@@ -215,11 +196,6 @@ Kirigami.ApplicationWindow {
                 onTriggered: root.showServer()
             }
         ]
-    }
-
-    Component {
-        id: planPage
-        PlanPage {}
     }
 
     Component {
@@ -366,17 +342,9 @@ Kirigami.ApplicationWindow {
                             }
 
                             QQC2.Button {
-                                text: "Plan"
-                                icon.name: "view-statistics"
-                                QQC2.ToolTip.text: "Estimate memory for this model at other context sizes"
-                                QQC2.ToolTip.visible: hovered
-                                onClicked: root.showPlanner(card.modelData.name)
-                            }
-
-                            QQC2.Button {
                                 text: "Tune"
                                 icon.name: "configure"
-                                QQC2.ToolTip.text: "Change this model's settings and save them as a variant"
+                                QQC2.ToolTip.text: "See its memory at other context sizes, change its settings and save them as a variant"
                                 QQC2.ToolTip.visible: hovered
                                 onClicked: root.showTuner(card.modelData.name)
                             }

@@ -7,12 +7,14 @@ import io.github.sova_nova.armillary
 // Edit a model's parameters and system prompt, and save the result as a
 // variant. The variant is rebuilt from the original's weights with
 // exactly what this page shows, so nothing is inherited by surprise.
+// The planner's memory estimate stays at the top and follows the
+// context as you change it.
 Kirigami.ScrollablePage {
     id: page
 
     required property Tuner tuner
     required property Planner planner
-    /// A context to fill in once the model has loaded (from the planner).
+    /// A context to fill in once the model has loaded (from chat).
     property int pendingContext: 0
 
     readonly property var info: JSON.parse(tuner.info)
@@ -20,6 +22,28 @@ Kirigami.ScrollablePage {
     readonly property bool ready: info.specs !== undefined
     readonly property var models: JSON.parse(planner.models)
     readonly property bool busy: status.state === "saving" || status.state === "verifying" || status.state === "loading"
+    // The planner's estimate, once it is for this model.
+    readonly property var plan: JSON.parse(planner.result)
+    readonly property bool planned: plan.total !== undefined && planner.model === tuner.model
+    // The context the model will get: the one set here, or its default.
+    readonly property int context: {
+        const set = Number(edits.params.num_ctx)
+        return set > 0 ? set : (planned ? plan.context : 4096)
+    }
+    readonly property int trained: planned ? plan.trainedContext : 1048576
+    // Slider positions are powers of two from 2K to the trained context.
+    readonly property int minExp: 11
+    readonly property int maxExp: Math.max(minExp, Math.ceil(Math.log2(trained)))
+
+    function gib(bytes) {
+        return (bytes / 1073741824).toFixed(bytes < 1073741824 ? 2 : 1) + " GiB"
+    }
+    function tokens(n) {
+        return Number(n).toLocaleString(Qt.locale(), "f", 0)
+    }
+    function setContext(n) {
+        setParam("num_ctx", Math.max(256, Math.min(Math.round(n), trained)))
+    }
 
     // The edited state: every offered parameter (null = not set) and the
     // system prompt. Replaced, never mutated, so bindings notice.
@@ -55,7 +79,7 @@ Kirigami.ScrollablePage {
             syncPlanner()
     }
 
-    // The planner answers "does this context fit?" for the num_ctx row.
+    // The planner estimates memory at the context shown here.
     function syncPlanner() {
         const ctx = Number(edits.params.num_ctx)
         planner.model = tuner.model
@@ -85,21 +109,52 @@ Kirigami.ScrollablePage {
     }
     Component.onCompleted: if (ready) resetEdits()
 
-    ColumnLayout {
-        spacing: Kirigami.Units.largeSpacing
-
-        Kirigami.FormLayout {
-            Layout.fillWidth: true
-
-            QQC2.ComboBox {
-                Kirigami.FormData.label: "Model:"
-                Layout.fillWidth: true
-                model: page.models
-                currentIndex: page.models.indexOf(page.tuner.model)
-                displayText: currentIndex < 0 ? (page.tuner.model || "Choose an installed model") : currentText
-                onActivated: index => page.tuner.model = page.models[index]
+    // Fixed above the scrolling form: what is being tuned, and whether it
+    // fits at the context chosen below.
+    header: QQC2.Pane {
+        padding: Kirigami.Units.largeSpacing
+        bottomPadding: Kirigami.Units.smallSpacing
+        background: Rectangle {
+            color: Kirigami.Theme.backgroundColor
+            Kirigami.Separator {
+                anchors { left: parent.left; right: parent.right; bottom: parent.bottom }
             }
         }
+
+        ColumnLayout {
+            anchors.fill: parent
+            spacing: Kirigami.Units.smallSpacing
+
+            RowLayout {
+                Layout.fillWidth: true
+                QQC2.Label { text: "Model:" }
+                QQC2.ComboBox {
+                    Layout.fillWidth: true
+                    Layout.maximumWidth: Kirigami.Units.gridUnit * 20
+                    model: page.models
+                    currentIndex: page.models.indexOf(page.tuner.model)
+                    displayText: currentIndex < 0 ? (page.tuner.model || "Choose an installed model") : currentText
+                    onActivated: index => page.tuner.model = page.models[index]
+                }
+                QQC2.ToolButton {
+                    icon.name: "view-refresh"
+                    text: "Reload"
+                    display: QQC2.AbstractButton.IconOnly
+                    QQC2.ToolTip.text: "Read the model list and memory again"
+                    QQC2.ToolTip.visible: hovered
+                    onClicked: page.planner.reload()
+                }
+            }
+            MemoryPanel {
+                Layout.fillWidth: true
+                visible: page.ready && page.planned
+                r: page.plan
+            }
+        }
+    }
+
+    ColumnLayout {
+        spacing: Kirigami.Units.largeSpacing
 
         Kirigami.InlineMessage {
             Layout.fillWidth: true
@@ -171,6 +226,93 @@ Kirigami.ScrollablePage {
                     font.family: "monospace"
                     text: page.info.template ?? ""
                 }
+            }
+        }
+
+        // ── Server-wide what-ifs (estimate only) ──
+        ColumnLayout {
+            Layout.fillWidth: true
+            visible: page.ready && advanced.checked
+            spacing: Kirigami.Units.smallSpacing
+
+            Kirigami.Heading { level: 3; text: "Server settings (estimate only)" }
+            Hint {
+                text: "These are server settings, so they apply to every model and aren't saved in the variant. Changing them here only changes the estimate above; to change them for real, use the Server page. They start at what your server uses."
+            }
+            Kirigami.FormLayout {
+                Layout.fillWidth: true
+
+                QQC2.ComboBox {
+                    id: cacheBox
+                    Kirigami.FormData.label: "KV cache type:"
+                    model: ["f16", "q8_0", "q4_0"]
+                    currentIndex: Math.max(0, model.indexOf(page.planner.cache))
+                    onActivated: index => page.planner.cache = model[index]
+                }
+                Hint {
+                    text: "How precisely the cache stores each value. q8_0 halves the cache with almost no quality loss; q4_0 quarters it but can blur details in long conversations. (OLLAMA_KV_CACHE_TYPE)"
+                }
+                Hint {
+                    visible: page.planned && page.planner.cache !== "q8_0" && page.plan.hints.byCache.q8_0 !== null
+                    emphasis: true
+                    text: !page.planned || page.plan.hints.byCache.q8_0 === null ? "" : page.planner.cache === "f16"
+                        ? "q8_0 would save " + page.gib(page.plan.kvCache - page.plan.hints.byCache.q8_0 + page.plan.recurrentState) + " here."
+                        : "q8_0 would use " + page.gib(page.plan.hints.byCache.q8_0 - page.plan.kvCache - page.plan.recurrentState) + " more, for better accuracy."
+                }
+                QQC2.SpinBox {
+                    Kirigami.FormData.label: "Parallel requests:"
+                    from: 1
+                    to: 16
+                    value: page.planner.parallel
+                    onValueModified: page.planner.parallel = value
+                }
+                Hint {
+                    text: "How many requests Ollama answers at the same time (OLLAMA_NUM_PARALLEL). Each one gets its own full cache, so 2 doubles the cache. On a single-user desktop, 1 is usually right."
+                }
+            }
+        }
+
+        // ── Memory breakdown ──
+        ColumnLayout {
+            Layout.fillWidth: true
+            visible: page.ready && page.planned && advanced.checked
+            spacing: Kirigami.Units.smallSpacing
+
+            Kirigami.Heading { level: 3; text: "Memory estimate" }
+            Kirigami.FormLayout {
+                Layout.fillWidth: true
+
+                QQC2.Label {
+                    Kirigami.FormData.label: "Weights:"
+                    text: page.planned ? page.gib(page.plan.weights) + "  (the model file)" : ""
+                }
+                QQC2.Label {
+                    Kirigami.FormData.label: "KV cache:"
+                    text: !page.planned ? "" : page.gib(page.plan.kvCache) + "  ("
+                        + [page.plan.layers.full > 0 ? page.plan.layers.full + " full-attention layers × " + page.tokens(page.plan.context) + " tokens" : "",
+                           page.plan.layers.sliding > 0 ? page.plan.layers.sliding + " sliding-window layers × " + page.tokens(page.plan.layers.window) + "-token window" : ""]
+                            .filter(s => s).join(", ") + ")"
+                }
+                QQC2.Label {
+                    Kirigami.FormData.label: "Recurrent state:"
+                    visible: page.planned && page.plan.recurrentState > 0
+                    text: page.planned ? page.gib(page.plan.recurrentState) + "  (" + page.plan.layers.recurrent + " layers, fixed size)" : ""
+                }
+                QQC2.Label {
+                    Kirigami.FormData.label: "Compute:"
+                    text: page.planned ? page.gib(page.plan.compute) + "  (an allowance; llama.cpp sizes this when it loads)" : ""
+                }
+                QQC2.Label {
+                    Kirigami.FormData.label: "Total:"
+                    font.bold: true
+                    text: page.planned ? page.gib(page.plan.total) : ""
+                }
+            }
+            Hint {
+                visible: page.planned && page.plan.loaded !== null
+                text: !page.planned || page.plan.loaded === null ? ""
+                    : "Loaded now at " + page.tokens(page.plan.loaded.context) + " tokens. Ollama reports " + page.gib(page.plan.loaded.size) + "."
+                      + (page.plan.ollamaUndercounts ? " Ollama 0.40 leaves the full-attention part of this model's cache out of that figure, so the real use is higher." : "")
             }
         }
 
@@ -285,8 +427,45 @@ Kirigami.ScrollablePage {
         Layout.fillWidth: true
         spacing: Kirigami.Units.smallSpacing
 
+        readonly property bool isContext: modelData.name === "num_ctx"
+
+        // The context: a slider over powers of two, and an exact number.
         RowLayout {
-            visible: row.modelData.kind !== "texts"
+            visible: row.isContext
+            Layout.fillWidth: true
+            Layout.maximumWidth: Kirigami.Units.gridUnit * 30
+
+            QQC2.Slider {
+                Layout.fillWidth: true
+                from: page.minExp
+                to: page.maxExp
+                stepSize: 1
+                snapMode: QQC2.Slider.SnapAlways
+                value: Math.log2(Math.max(2048, page.context))
+                onMoved: page.setContext(Math.pow(2, value))
+            }
+            QQC2.SpinBox {
+                from: 256
+                to: page.trained
+                stepSize: 1024
+                editable: true
+                value: page.context
+                onValueModified: page.setContext(value)
+            }
+            QQC2.Label { text: "tokens" }
+            QQC2.ToolButton {
+                visible: row.value !== null
+                icon.name: "edit-undo"
+                text: "Use default"
+                display: QQC2.AbstractButton.IconOnly
+                QQC2.ToolTip.text: text
+                QQC2.ToolTip.visible: hovered
+                onClicked: page.setParam(row.modelData.name, null)
+            }
+        }
+
+        RowLayout {
+            visible: row.modelData.kind !== "texts" && !row.isContext
             Layout.fillWidth: true
 
             QQC2.TextField {
@@ -317,14 +496,6 @@ Kirigami.ScrollablePage {
                 QQC2.ToolTip.text: text
                 QQC2.ToolTip.visible: hovered
                 onClicked: { page.setParam(row.modelData.name, null); field.text = "" }
-            }
-            QQC2.Button {
-                visible: row.modelData.name === "num_ctx"
-                text: "Check fit"
-                icon.name: "view-statistics"
-                QQC2.ToolTip.text: "Open the planner with this context"
-                QQC2.ToolTip.visible: hovered
-                onClicked: applicationWindow().showPlanner(page.tuner.model, Number(row.value) || 0)
             }
         }
 
@@ -386,20 +557,35 @@ Kirigami.ScrollablePage {
             text: row.modelData.help + (row.modelData.default !== null
                 ? " Empty means " + row.modelData.default + ", " + row.modelData.defaultSource + "." : "")
         }
-        QQC2.Label {
-            Layout.fillWidth: true
-            Layout.maximumWidth: Kirigami.Units.gridUnit * 30
-            wrapMode: Text.Wrap
-            visible: row.modelData.name === "num_ctx" && page.planner.model === page.tuner.model && JSON.parse(page.planner.result).fit !== undefined
+        // What changing the context costs, and why it grows slowly for
+        // some models.
+        Hint {
+            visible: row.isContext && page.planned && text !== ""
+            emphasis: true
             text: {
-                const r = JSON.parse(page.planner.result)
-                if (r.fit === undefined) return ""
-                const g = n => (n / 1073741824).toFixed(1) + " GiB"
-                const t = Number(r.context).toLocaleString(Qt.locale(), "f", 0)
-                return r.fit === "gpu" ? "✓ At " + t + " tokens this fits on your GPU (" + g(r.total) + ")."
-                    : r.fit === "spills" ? "⚠ At " + t + " tokens, " + g(r.spill) + " would run on the CPU."
-                    : "✗ At " + t + " tokens this doesn't fit in GPU and RAM."
+                if (!row.isContext || !page.planned) return ""
+                const r = page.plan
+                const parts = []
+                const now = r.kvCache + r.recurrentState
+                if (r.hints.doubled !== null)
+                    parts.push("Doubling to " + page.tokens(r.context * 2) + " adds " + page.gib(r.hints.doubled - now) + ".")
+                if (r.hints.halved !== null)
+                    parts.push("Halving saves " + page.gib(now - r.hints.halved) + ".")
+                if (r.layers.sliding > 0)
+                    parts.push(r.layers.sliding + " of this model's layers only remember the last " + page.tokens(r.layers.window) + " tokens, so its cache grows slowly.")
+                if (r.layers.recurrent > 0)
+                    parts.push(r.layers.recurrent + " of its layers keep a fixed-size state instead of a cache, which does not grow with context.")
+                return parts.join(" ")
             }
         }
+    }
+
+    component Hint: QQC2.Label {
+        property bool emphasis: false
+        Layout.fillWidth: true
+        Layout.maximumWidth: Kirigami.Units.gridUnit * 30
+        wrapMode: Text.Wrap
+        opacity: emphasis ? 1 : 0.7
+        font: emphasis ? Kirigami.Theme.defaultFont : Kirigami.Theme.smallFont
     }
 }
