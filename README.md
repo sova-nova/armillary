@@ -46,6 +46,39 @@ cargo build --release
 
 ## Usage
 
+### Find a model on Hugging Face
+
+Search GGUF repos, most downloaded first:
+
+```console
+$ armillary search gemma --limit 3
+unsloth/gemma-4-26B-A4B-it-GGUF           6.2M downloads    1.4k likes  updated 2026-07-17
+turintech/gemma-4-E2B-it-Artemis-GGUF     2.8M downloads      24 likes  updated 2026-11-16
+unsloth/gemma-4-12b-it-GGUF               2.3M downloads    1.0k likes  updated 2026-07-17
+```
+
+Give it a repo (`user/repo`, `hf.co/user/repo` or a link) to see which files you actually need. Each quant is one entry, even when it is split into several files, and files Ollama doesn't use (MTP draft heads, importance matrices) are left out:
+
+```console
+$ armillary search unsloth/gemma-4-26B-A4B-it-GGUF
+unsloth/gemma-4-26B-A4B-it-GGUF  (https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF)
+commit c099eb48e663
+
+Quants:
+  UD-IQ2_XXS     9.2 GiB
+  ...
+  UD-Q4_K_M     15.8 GiB
+  ...
+  BF16          47.0 GiB  (2 files)
+
+Image input (mmproj):
+  F16            1.1 GiB  (default)
+  BF16           1.1 GiB
+  F32            2.1 GiB
+```
+
+Only public repos for now; a gated repo (one that needs a login and an accepted license) is pointed out.
+
 ### Look inside a model file
 
 ```console

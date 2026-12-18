@@ -8,6 +8,7 @@ use armillary_core::display;
 use armillary_core::doctor::{self, Level};
 use armillary_core::estimate::{self, CacheType, Fit};
 use armillary_core::gguf::GgufHeader;
+use armillary_core::huggingface::{self, Hub, Query, RepoId};
 use armillary_core::import::{self, Done, Event, ImportOptions, ImportPlan, Verification};
 use armillary_core::model_info::{ModelInfo, format_parameter_count};
 use armillary_core::ollama::{self, Client};
@@ -49,6 +50,15 @@ enum Command {
         /// Server address; overrides OLLAMA_HOST (default http://127.0.0.1:11434)
         #[arg(long)]
         host: Option<String>,
+    },
+    /// Find GGUF models on Hugging Face, or list the files of one repo
+    Search {
+        /// Words to search for, or a repo: user/repo, hf.co/user/repo or a Hugging Face link
+        #[arg(required = true)]
+        query: Vec<String>,
+        /// How many repos to list (most downloaded first)
+        #[arg(long, default_value_t = huggingface::SEARCH_PAGE, value_parser = clap::value_parser!(u32).range(1..=300))]
+        limit: u32,
     },
     /// Import a GGUF file into Ollama
     Import {
@@ -102,6 +112,7 @@ fn main() -> ExitCode {
             parallel,
             host,
         } => run_estimate(&model, ctx, cache, parallel, host),
+        Command::Search { query, limit } => run_search(&query.join(" "), limit),
         Command::Import {
             file,
             name,
@@ -587,6 +598,142 @@ fn run_estimate(
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_search(text: &str, limit: u32) -> Result<ExitCode, String> {
+    let hub = Hub::new().map_err(|e| e.to_string())?;
+    let runtime = runtime()?;
+    match huggingface::query::parse(text)? {
+        Query::Repo { id, quant } => {
+            runtime.block_on(show_repo(&hub, &id, quant.as_deref()))?;
+        }
+        Query::Search(words) => runtime.block_on(search_repos(&hub, &words, limit))?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn search_repos(hub: &Hub, words: &str, limit: u32) -> Result<(), String> {
+    let mut repos = Vec::new();
+    let mut cursor = None;
+    let mut more;
+    loop {
+        let page = hub
+            .search(words, cursor.as_deref())
+            .await
+            .map_err(|e| e.to_string())?;
+        repos.extend(page.repos);
+        more = page.next.is_some();
+        if repos.len() >= limit as usize || !more {
+            break;
+        }
+        cursor = page.next;
+    }
+    more |= repos.len() > limit as usize;
+    repos.truncate(limit as usize);
+
+    if repos.is_empty() {
+        println!("No GGUF models on Hugging Face match {words:?}.");
+        return Ok(());
+    }
+    let width = repos
+        .iter()
+        .map(|r| r.id.to_string().len())
+        .max()
+        .unwrap_or(0);
+    for repo in &repos {
+        let updated = repo.last_modified.get(..10).unwrap_or("");
+        let gated = if repo.gated { "  needs login" } else { "" };
+        println!(
+            "{:<width$}  {:>7} downloads  {:>6} likes  updated {updated}{gated}",
+            repo.id.to_string(),
+            compact(repo.downloads),
+            compact(repo.likes),
+        );
+    }
+    println!();
+    if more {
+        println!("More results: add --limit {}.", (limit + 30).min(300));
+    }
+    println!("List a repo's files with: armillary search <user/repo>");
+    Ok(())
+}
+
+async fn show_repo(hub: &Hub, id: &RepoId, wanted: Option<&str>) -> Result<(), String> {
+    let repo = hub.repo(id).await.map_err(|e| e.to_string())?;
+    println!("{id}  ({})", hub.repo_page(id));
+    println!("commit {}", &repo.commit[..12]);
+    if repo.gated {
+        println!();
+        println!(
+            "{}  This repo needs a Hugging Face login and an accepted license.",
+            label(Level::Warn)
+        );
+        println!(
+            "       Armillary only downloads public models for now; open the link above to request access."
+        );
+    }
+
+    let catalog = repo.catalog();
+    if catalog.quants.is_empty() {
+        println!();
+        println!("No GGUF model files that Ollama can import.");
+        return Ok(());
+    }
+    println!();
+    println!("Quants:");
+    let width = catalog
+        .quants
+        .iter()
+        .map(|q| q.label.len())
+        .max()
+        .unwrap_or(0);
+    for quant in &catalog.quants {
+        let parts = match quant.files.len() {
+            1 => String::new(),
+            n => format!("  ({n} files)"),
+        };
+        let mark = match wanted {
+            Some(w) if quant.label.eq_ignore_ascii_case(w) => "  <- requested",
+            _ => "",
+        };
+        println!(
+            "  {:<width$}  {:>6.1} GiB{parts}{mark}",
+            quant.label,
+            gib(quant.size())
+        );
+    }
+    if let Some(w) = wanted.filter(|w| catalog.quant(w).is_none()) {
+        println!();
+        println!("{}  This repo has no quant named {w}.", label(Level::Warn));
+    }
+    if !catalog.projectors.is_empty() {
+        let default = catalog.default_projector().map(|p| p.label.as_str());
+        println!();
+        println!("Image input (mmproj):");
+        for projector in &catalog.projectors {
+            let mark = if Some(projector.label.as_str()) == default {
+                "  (default)"
+            } else {
+                ""
+            };
+            println!(
+                "  {:<width$}  {:>6.1} GiB{mark}",
+                projector.label,
+                gib(projector.file.size)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// 6185830 → "6.2M", 1418 → "1.4k", 950 → "950".
+fn compact(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        1_000_000..1_000_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        _ => format!("{:.1}B", n as f64 / 1e9),
+    }
 }
 
 /// 131072 → "131,072".

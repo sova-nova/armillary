@@ -11,6 +11,7 @@ pub mod doctor;
 pub mod estimate;
 pub mod gguf;
 pub mod hardware;
+pub mod huggingface;
 pub mod import;
 pub mod model_info;
 pub mod ollama;

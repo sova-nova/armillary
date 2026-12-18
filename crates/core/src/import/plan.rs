@@ -171,7 +171,7 @@ pub fn normalize_name(name: &str) -> Result<String, String> {
 }
 
 /// Splits `<prefix>-00002-of-00005` into the prefix, part and total.
-fn split_shard_suffix(stem: &str) -> Option<(&str, u32, u32)> {
+pub(crate) fn split_shard_suffix(stem: &str) -> Option<(&str, u32, u32)> {
     let (rest, total) = stem.rsplit_once("-of-")?;
     let (prefix, part) = rest.rsplit_once('-')?;
     let five_digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
