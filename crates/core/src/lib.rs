@@ -5,6 +5,7 @@
 
 pub mod arch_support;
 pub mod blob;
+pub mod chat;
 pub mod display;
 pub mod doctor;
 pub mod estimate;

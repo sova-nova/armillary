@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The address Ollama uses when `OLLAMA_HOST` is not set.
 pub const DEFAULT_HOST: &str = "http://127.0.0.1:11434";
@@ -175,6 +175,69 @@ pub struct ModelDetails {
     pub family: String,
     pub parameter_size: String,
     pub quantization_level: String,
+}
+
+/// One message sent to `/api/chat`. Earlier answers' reasoning is not
+/// sent back: chat templates expect only the final text in the history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ChatMessage {
+    /// `system`, `user` or `assistant`.
+    pub role: String,
+    pub content: String,
+}
+
+/// What to ask `/api/chat` for.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChatRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    /// Only for models whose capabilities list "thinking": Ollama answers
+    /// any other model that sets it with HTTP 400.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub think: Option<bool>,
+}
+
+/// A piece of a streamed answer.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChatDelta {
+    pub thinking: String,
+    pub content: String,
+}
+
+/// The counts and timings Ollama sends with the last piece of an answer.
+/// Durations are in nanoseconds, as Ollama reports them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct ChatDone {
+    /// `stop` (finished), `length` (hit num_predict or the context), ...
+    pub done_reason: String,
+    /// Tokens of the prompt: the whole history as the model saw it,
+    /// including the part reused from the cache.
+    pub prompt_eval_count: u64,
+    /// Tokens generated, thinking included.
+    pub eval_count: u64,
+    pub total_duration: u64,
+    pub load_duration: u64,
+    pub prompt_eval_duration: u64,
+    pub eval_duration: u64,
+}
+
+/// One line of the streamed response.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ChatLine {
+    message: ChatLineMessage,
+    done: bool,
+    error: Option<String>,
+    #[serde(flatten)]
+    stats: ChatDone,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct ChatLineMessage {
+    content: String,
+    thinking: String,
 }
 
 /// Cheap to clone: clones share one connection pool.
@@ -400,6 +463,57 @@ impl Client {
         Self::check(response).await.map(|_| ())
     }
 
+    /// Streams an answer from `POST /api/chat`, calling `on_delta` for
+    /// each piece of thinking or text as it arrives.
+    ///
+    /// To stop an answer early, drop the future: the connection closes and
+    /// Ollama stops generating. Whatever `on_delta` received is the
+    /// partial answer.
+    pub async fn chat(
+        &self,
+        request: &ChatRequest,
+        mut on_delta: impl FnMut(ChatDelta),
+    ) -> Result<ChatDone, OllamaError> {
+        let mut body = serde_json::to_value(request).map_err(|e| OllamaError::Request {
+            url: self.base.to_string(),
+            reason: e.to_string(),
+        })?;
+        body["stream"] = true.into();
+        let mut response = self
+            .http
+            .post(self.endpoint("api/chat"))
+            .timeout(LONG_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| self.request_error(e))?;
+        response = Self::check(response).await?;
+
+        // Newline-delimited JSON, like `create`.
+        let mut pending = Vec::new();
+        loop {
+            let chunk = response.chunk().await.map_err(|e| self.request_error(e))?;
+            let finished = chunk.is_none();
+            if let Some(chunk) = chunk {
+                pending.extend_from_slice(&chunk);
+            } else {
+                pending.push(b'\n');
+            }
+            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = pending.drain(..=end).collect();
+                if let Some(done) = parse_chat_line(&line, &mut on_delta)? {
+                    return Ok(done);
+                }
+            }
+            if finished {
+                return Err(OllamaError::Api {
+                    status: 200,
+                    message: "the answer ended without Ollama saying it was done".into(),
+                });
+            }
+        }
+    }
+
     /// Frees a loaded model's memory now instead of waiting for its
     /// keep-alive to run out. A generate request with no prompt and a
     /// keep-alive of 0 is Ollama's documented way to unload.
@@ -462,6 +576,39 @@ impl Client {
         url.set_path(&format!("{base_path}/{path}"));
         url
     }
+}
+
+/// Handles one line of a streamed chat answer. Returns the final counts
+/// once Ollama says it is done.
+fn parse_chat_line(
+    line: &[u8],
+    on_delta: &mut impl FnMut(ChatDelta),
+) -> Result<Option<ChatDone>, OllamaError> {
+    let text = String::from_utf8_lossy(line);
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let line: ChatLine = serde_json::from_str(text).map_err(|_| OllamaError::Api {
+        status: 200,
+        message: format!("unexpected line in response: {text}"),
+    })?;
+    // Once streaming has started the status stays 200, so errors arrive
+    // as {"error": "..."} lines.
+    if let Some(message) = line.error {
+        return Err(OllamaError::Api {
+            status: 200,
+            message,
+        });
+    }
+    let delta = ChatDelta {
+        thinking: line.message.thinking,
+        content: line.message.content,
+    };
+    if !delta.thinking.is_empty() || !delta.content.is_empty() {
+        on_delta(delta);
+    }
+    Ok(line.done.then_some(line.stats))
 }
 
 /// Parses one line of a streamed status response. Returns the status text,
@@ -592,5 +739,65 @@ mod tests {
             matches!(err, OllamaError::Api { ref message, .. } if message == "invalid split GGUF")
         );
         assert!(parse_status_line(b"not json").is_err());
+    }
+
+    #[test]
+    fn parses_streamed_chat_lines() {
+        let mut deltas = Vec::new();
+        let mut collect = |d: ChatDelta| deltas.push(d);
+        let thinking = br#"{"model":"m","message":{"role":"assistant","content":"","thinking":"Hmm"},"done":false}"#;
+        assert_eq!(parse_chat_line(thinking, &mut collect).unwrap(), None);
+        let text = br#"{"model":"m","message":{"role":"assistant","content":"Hi"},"done":false}"#;
+        assert_eq!(parse_chat_line(text, &mut collect).unwrap(), None);
+        assert_eq!(parse_chat_line(b"  \n", &mut collect).unwrap(), None);
+        let last = br#"{"model":"m","message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","total_duration":900,"load_duration":100,"prompt_eval_count":26,"prompt_eval_duration":200,"eval_count":12,"eval_duration":500}"#;
+        let done = parse_chat_line(last, &mut collect).unwrap().unwrap();
+        assert_eq!(done.done_reason, "stop");
+        assert_eq!((done.prompt_eval_count, done.eval_count), (26, 12));
+        assert_eq!(done.load_duration, 100);
+        assert_eq!(
+            deltas,
+            [
+                ChatDelta {
+                    thinking: "Hmm".into(),
+                    content: String::new()
+                },
+                ChatDelta {
+                    thinking: String::new(),
+                    content: "Hi".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_errors_mid_stream_are_errors() {
+        let err = parse_chat_line(
+            br#"{"error":"model runner has unexpectedly stopped"}"#,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unexpectedly stopped"));
+        assert!(parse_chat_line(b"not json", &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn think_is_sent_only_when_set() {
+        let mut request = ChatRequest {
+            model: "m".into(),
+            messages: vec![ChatMessage {
+                role: "user".into(),
+                content: "hi".into(),
+            }],
+            think: None,
+        };
+        assert!(
+            serde_json::to_value(&request)
+                .unwrap()
+                .get("think")
+                .is_none()
+        );
+        request.think = Some(false);
+        assert_eq!(serde_json::to_value(&request).unwrap()["think"], false);
     }
 }
