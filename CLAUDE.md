@@ -19,27 +19,29 @@ The owner wants a nicer front end for local models than `ollama run` in a termin
 
 Build in this order. Each stage should be useful on its own.
 
-1. **GGUF import helper** (first milestone, a CLI). Done: `inspect`, `doctor` and `import`.
+1. **GGUF import helper.** Done: CLI `inspect`, `doctor` and `import`, and the GUI Import page (review a file, then import with progress and cancel).
    - Read GGUF metadata: architecture, parameter size, quant/file type, trained context length, whether a chat template is embedded.
    - Detect split files and multimodal models that need an `mmproj` file.
    - Check the installed Ollama version, and warn when the architecture may be unsupported (point the user to update instead of a bare 500).
    - Generate the Modelfile, suggest a sensible name (model + size + quant), and run `ollama create`.
    - Check which Ollama server is answering and where its model store is, to catch the systemd vs. manual-server mix-up.
-2. **Resource and tuning dashboard**
+2. **Resource and tuning dashboard.** Done in the GUI: Overview, Tune (with the memory estimate) and Server pages.
    - Show loaded models and the CPU/GPU split (`ollama ps` / API).
    - Estimate KV cache memory for a given `num_ctx` from model metadata, against available VRAM.
    - Edit Modelfile parameters visually (`num_ctx`, sampling, `num_gpu`, stop tokens, system prompt) and recreate the model.
    - Surface server env settings (flash attention, KV cache type, keep-alive).
-3. **Chat and harness front end**
+3. **Chat and harness front end.** In progress: streaming chat with Unload, saved or in-memory chats, a context meter whose popover sets a per-chat context. The agent-loop UI is not started.
    - A pleasant chat view over Ollama's HTTP API (`/api/chat`, streaming).
    - Later: the UI for the owner's own agent loop, showing tool calls, approval prompts, and a context-usage meter.
 4. **Fedora packaging** (later): RPM spec or COPR repo, and possibly a Flatpak.
 
+Next, before more chat work: find and download GGUFs from Hugging Face inside the app (problem 1 above), feeding the Import page.
+
 ## Tech direction
 
-- **Language: Rust** (decided). Cargo workspace: `crates/core` (`armillary-core`, all logic, no GUI dependency), `crates/cli` (`armillary-cli`, builds the `armillary` binary), and later `crates/gui`. Toolchain via rustup; run `cargo fmt`, `cargo clippy --all-targets` and `cargo test` before committing, and rebuild `target/release` after changes the owner will test.
+- **Language: Rust** (decided). Cargo workspace: `crates/core` (`armillary-core`, all logic, no GUI dependency), `crates/cli` (`armillary-cli`, builds the `armillary` binary), and `crates/gui` (`armillary-gui`). Toolchain via rustup; run `cargo fmt`, `cargo clippy --all-targets` and `cargo test` before committing, and rebuild `target/release` after changes the owner will test.
 - **License: Apache-2.0** (decided). Chosen for its patent grant and permissive terms; `license = "Apache-2.0"` in Cargo.toml, full text in `LICENSE`.
-- **GUI: cxx-qt + QML + Kirigami** (decided, ADR 0004), dynamically linked against the system Qt. Needs the `lld` linker. The app may start/stop only Ollama servers it launched itself (ADR 0005); it starts `ollama serve` as the leader of a new process group and signals only that group. Its server settings are saved in `$XDG_CONFIG_HOME/armillary/server.toml` (`crates/core/src/server/`, `toml` crate). Chat lives in `crates/core/src/chat/`: conversations go through the `ConversationStore` seam (JSON files in `$XDG_DATA_HOME/armillary/conversations`, owner-only permissions, format `version` 1) so SQLite can replace it later; chat preferences are in `chat.toml`. All paths come from `crates/core/src/paths.rs`.
+- **GUI: cxx-qt + QML + Kirigami** (decided, ADR 0004), dynamically linked against the system Qt. Needs the `lld` linker. The app may start/stop only Ollama servers it launched itself (ADR 0005); it starts `ollama serve` as the leader of a new process group and signals only that group. Its server settings are saved in `$XDG_CONFIG_HOME/armillary/server.toml` (`crates/core/src/server/`, `toml` crate). Importing runs through `import::plan` (changes nothing) then `import::execute`, which can be cancelled by dropping it until `Event::Creating`. Chat lives in `crates/core/src/chat/`: conversations go through the `ConversationStore` seam (JSON files in `$XDG_DATA_HOME/armillary/conversations`, owner-only permissions, format `version` 1) so SQLite can replace it later; chat preferences are in `chat.toml`. All paths come from `crates/core/src/paths.rs`.
 - Talk to Ollama only through its HTTP API so the backend can be swapped later (Ollama also has an OpenAI-compatible endpoint at `/v1`).
 - GGUF metadata is read directly from the file header (`crates/core/src/gguf.rs`); no need to load the model. Treat GGUF files as untrusted input: never allocate from a count or length the file claims without a limit.
 
