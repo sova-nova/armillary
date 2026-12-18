@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ollama::{ChatMessage, ChatRequest};
+use crate::ollama::{ChatMessage, ChatRequest, Client, OllamaError};
+use crate::{estimate, hardware};
 
 pub use answer::Answer;
 pub use store::{ConversationStore, JsonStore, Listing, StoreError, Summary};
@@ -226,26 +227,154 @@ impl Conversation {
         0
     }
 
-    /// Characters per token, measured from the last answer: its prompt
-    /// count against the characters of the messages before it.
+    /// Characters per token, measured from the newest answer whose
+    /// measurement is plausible: its prompt count against the characters
+    /// of the messages before it.
+    ///
+    /// Once Ollama has dropped messages, an answer's prompt count no longer
+    /// covers all the characters before it, and the ratio comes out too
+    /// high, so that answer can't be trusted to calibrate. Real text runs
+    /// about 1.5 to 6 characters per token; outside that, look further
+    /// back, or use the default. Short prompts are skipped too, since the
+    /// template's own tokens dominate them.
     fn chars_per_token(&self) -> f64 {
-        let Some(index) = self.messages.iter().rposition(|m| m.stats.is_some()) else {
-            return DEFAULT_CHARS_PER_TOKEN;
-        };
-        let prompt = self.messages[index]
-            .stats
-            .as_ref()
-            .map_or(0, |s| s.prompt_tokens);
-        let chars: usize = self.messages[..index]
-            .iter()
-            .map(|m| m.content.chars().count())
-            .sum();
-        if prompt == 0 || chars == 0 {
-            return DEFAULT_CHARS_PER_TOKEN;
+        let mut chars_before = 0usize;
+        let mut best = None;
+        for message in &self.messages {
+            if let Some(stats) = &message.stats
+                && stats.prompt_tokens >= 64
+            {
+                let ratio = chars_before as f64 / stats.prompt_tokens as f64;
+                if (1.5..=6.0).contains(&ratio) {
+                    best = Some(ratio);
+                }
+            }
+            chars_before += message.content.chars().count();
         }
-        // The prompt also holds the template's own tokens, which makes
-        // short chats look denser than they are; stay in a sane range.
-        (chars as f64 / prompt as f64).clamp(1.0, 8.0)
+        best.unwrap_or(DEFAULT_CHARS_PER_TOKEN)
+    }
+}
+
+/// Where a context limit came from, so the page can say why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitSource {
+    /// The model is loaded with this context right now.
+    Loaded,
+    /// The model's own `num_ctx`.
+    Modelfile,
+    /// The server's `OLLAMA_CONTEXT_LENGTH`.
+    Server,
+    /// Ollama's default for this much VRAM.
+    Default,
+}
+
+impl LimitSource {
+    pub fn name(self) -> &'static str {
+        match self {
+            LimitSource::Loaded => "loaded",
+            LimitSource::Modelfile => "modelfile",
+            LimitSource::Server => "server",
+            LimitSource::Default => "default",
+        }
+    }
+}
+
+/// How many tokens of context `model` gets: what it is loaded with if it
+/// is, otherwise what Ollama will give it when it loads. `server_context`
+/// is the server's `OLLAMA_CONTEXT_LENGTH`, when known.
+pub async fn context_limit(
+    client: &Client,
+    model: &str,
+    server_context: Option<u64>,
+) -> Result<(u64, LimitSource), OllamaError> {
+    let running = client.running_models().await?;
+    if let Some(loaded) = running
+        .iter()
+        .find(|m| m.name == model && m.context_length > 0)
+    {
+        return Ok((loaded.context_length, LimitSource::Loaded));
+    }
+    let show = client.show(model).await?;
+    let wanted = if let Some(ctx) = show.parameter("num_ctx").and_then(|v| v.parse().ok()) {
+        (ctx, LimitSource::Modelfile)
+    } else if let Some(ctx) = server_context.filter(|&c| c > 0) {
+        (ctx, LimitSource::Server)
+    } else {
+        let vram = hardware::gpus().await.first().map_or(0, |g| g.total);
+        (estimate::ollama_default_context(vram), LimitSource::Default)
+    };
+    // Ollama caps a request at what the model was trained for.
+    let trained = show
+        .model_info
+        .get("general.architecture")
+        .and_then(|a| a.as_str())
+        .and_then(|arch| show.model_info.get(&format!("{arch}.context_length")))
+        .and_then(|v| v.as_u64())
+        .filter(|&t| t > 0);
+    Ok(match trained {
+        Some(t) if t < wanted.0 => (t, wanted.1),
+        _ => wanted,
+    })
+}
+
+/// What kind of failure an answer ran into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProblemKind {
+    /// No server answers; the page already offers to start one.
+    NoServer,
+    /// Ollama answered with an error, whose cause is often in its log.
+    Ollama,
+    Other,
+}
+
+impl ProblemKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ProblemKind::NoServer => "noServer",
+            ProblemKind::Ollama => "ollama",
+            ProblemKind::Other => "other",
+        }
+    }
+}
+
+/// A failed answer, in plain words, with what to do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Problem {
+    pub kind: ProblemKind,
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+/// Turns a failed request into something a person can act on, instead
+/// of a bare "500 Internal Server Error".
+pub fn problem(error: &OllamaError) -> Problem {
+    match error {
+        OllamaError::Unreachable { .. } => Problem {
+            kind: ProblemKind::NoServer,
+            message: "No Ollama server is answering.".into(),
+            hint: None,
+        },
+        OllamaError::Api { message, .. } => {
+            let hint = crate::server::log::explain(message).map(str::to_owned).or_else(|| {
+                if message.contains("not found") {
+                    Some("This model isn't installed on the server that is answering. If you have more than one Ollama (your own and the systemd service), the Overview's checks show which one answers and where its models are.".into())
+                } else if message.contains("unable to load model") || message.contains("unexpectedly stopped") {
+                    Some("Ollama's own log says why. If Armillary started the server, its log is on the Server page; otherwise run ollama serve in a terminal with OLLAMA_DEBUG=1 and try again.".into())
+                } else {
+                    None
+                }
+            });
+            Problem {
+                kind: ProblemKind::Ollama,
+                message: format!("Ollama could not answer: {message}"),
+                hint,
+            }
+        }
+        other => Problem {
+            kind: ProblemKind::Other,
+            message: other.to_string(),
+            hint: None,
+        },
     }
 }
 
@@ -442,6 +571,23 @@ mod tests {
     }
 
     #[test]
+    fn ignores_answers_measured_after_messages_were_dropped() {
+        let mut c = Conversation::new(None);
+        c.push_user(&"x".repeat(400));
+        // Untruncated: 400 characters were 133 tokens, 3 per token.
+        c.push(answer("ok", 133, 5));
+        c.push_user(&"y".repeat(400));
+        c.push_user(&"z".repeat(400));
+        // Truncated: 1,202 characters came to only 110 tokens (> 6 per
+        // token), so this answer must not calibrate.
+        c.push(answer("ok", 110, 5));
+        assert!((c.chars_per_token() - 3.0).abs() < 0.01);
+        // At 3 per token the three long messages need ~400 tokens, so a
+        // 250-token context has lost the first.
+        assert!(c.first_visible(250) > 0);
+    }
+
+    #[test]
     fn ids_are_unique_and_safe_as_file_names() {
         let a = new_id();
         let b = new_id();
@@ -479,6 +625,34 @@ mod tests {
             "see:  \n```\nx = 1\ny = 2\n```  \nend"
         );
         assert_eq!(markdown_with_line_breaks(""), "");
+    }
+
+    #[test]
+    fn explains_failed_answers() {
+        let api = |message: &str| OllamaError::Api {
+            status: 500,
+            message: message.into(),
+        };
+        let p = problem(&OllamaError::Unreachable {
+            url: "http://127.0.0.1:11434/".into(),
+            reason: "connection refused".into(),
+        });
+        assert_eq!(p.kind, ProblemKind::NoServer);
+
+        let p = problem(&api(
+            "unable to load model: /home/me/.ollama/models/blobs/sha256-abc",
+        ));
+        assert_eq!(p.kind, ProblemKind::Ollama);
+        assert!(p.hint.unwrap().contains("log"));
+
+        let p = problem(&api("model \"gemma4\" not found, try pulling it first"));
+        assert!(p.hint.unwrap().contains("server that is answering"));
+
+        // A known cause in the message itself is explained directly.
+        let p = problem(&api(
+            "model requires more system memory (12 GiB) than is available",
+        ));
+        assert!(p.hint.unwrap().contains("Not enough memory"));
     }
 
     #[test]

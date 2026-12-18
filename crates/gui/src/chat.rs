@@ -12,7 +12,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use armillary_core::chat::{
-    Answer, Conversation, ConversationStore, JsonStore, Message, Role, markdown_with_line_breaks,
+    self, Answer, Conversation, ConversationStore, JsonStore, Message, Role,
+    markdown_with_line_breaks,
 };
 use armillary_core::ollama::{self, ChatDone, Client, OllamaError};
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
@@ -47,8 +48,15 @@ pub mod qobject {
         /// Whether the open conversation's model can think (and so
         /// accepts the thinking switch).
         #[qproperty(bool, can_think)]
-        /// The last problem, shown once: `{message}` or `{}`.
+        /// The last problem: `{message, hint, kind, at}` or `{}`. `at`
+        /// tells repeated errors apart.
         #[qproperty(QString, error)]
+        /// Context use: `{used, limit, source, firstVisible}`; `used` is
+        /// null before the first answer.
+        #[qproperty(QString, meter)]
+        /// The server's OLLAMA_CONTEXT_LENGTH, set by QML from the Server
+        /// page; 0 when unknown or unset.
+        #[qproperty(i32, server_context)]
         type Chat = super::ChatRust;
 
         /// Re-reads installed models and saved conversations.
@@ -92,6 +100,8 @@ pub struct ChatRust {
     busy: bool,
     can_think: bool,
     error: QString,
+    meter: QString,
+    server_context: i32,
     commands: Option<UnboundedSender<Command>>,
 }
 
@@ -105,6 +115,8 @@ impl Default for ChatRust {
             busy: false,
             can_think: false,
             error: QString::from("{}"),
+            meter: QString::from("{}"),
+            server_context: 0,
             commands: None,
         }
     }
@@ -122,6 +134,7 @@ enum Command {
     SetThink(bool),
     Rename(String, String),
     Remove(String),
+    ServerContext(Option<u64>),
 }
 
 impl qobject::Chat {
@@ -176,6 +189,12 @@ impl cxx_qt::Initialize for qobject::Chat {
     fn initialize(mut self: Pin<&mut Self>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         self.as_mut().rust_mut().get_mut().commands = Some(sender);
+        self.as_mut()
+            .on_server_context_changed(|c| {
+                let context = u64::try_from(*c.server_context()).ok().filter(|&n| n > 0);
+                c.command(Command::ServerContext(context));
+            })
+            .release();
         let qt_thread = self.qt_thread();
         std::thread::spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -211,6 +230,7 @@ struct Worker {
     conversation: Conversation,
     /// Whether each model lists the "thinking" capability, as asked.
     thinks: HashMap<String, bool>,
+    server_context: Option<u64>,
 }
 
 impl Worker {
@@ -227,12 +247,17 @@ impl Worker {
             store: JsonStore::default_dir().map(JsonStore::new),
             conversation: Conversation::new(None),
             thinks: HashMap::new(),
+            server_context: None,
         };
         if let Some(e) = client_error {
-            worker.fail(&e);
+            worker.fail(&e, None, "other");
         }
         if worker.store.is_none() {
-            worker.fail("Cannot find where to save conversations: HOME is not set");
+            worker.fail(
+                "Cannot find where to save conversations: HOME is not set",
+                None,
+                "other",
+            );
         }
         // Start a new chat with the model used last.
         let last_model = worker.refresh().await;
@@ -268,12 +293,12 @@ impl Worker {
                         self.conversation = conversation;
                         self.publish_conversation().await
                     }
-                    Err(e) => self.fail(&e.to_string()),
+                    Err(e) => self.fail(&e.to_string(), None, "other"),
                 }
             }
             Command::Send(text) => {
                 if self.conversation.model.is_none() {
-                    return self.fail("Choose a model first");
+                    return self.fail("Choose a model first", None, "other");
                 }
                 self.conversation.push_user(&text);
                 self.save() && self.publish_conversation().await && self.answer().await
@@ -299,11 +324,15 @@ impl Worker {
                     messages.pop();
                 }
                 let Some(last) = messages.last_mut().filter(|m| m.role == Role::User) else {
-                    return self.fail("Only your last message can be edited, before it is answered or after you stop the answer");
+                    return self.fail(
+                        "Only your last message can be edited, before it is answered or after you stop the answer",
+                        None,
+                        "other",
+                    );
                 };
                 last.content = text.clone();
                 if messages.len() == 1 {
-                    self.conversation.title = armillary_core::chat::title_from(&text);
+                    self.conversation.title = chat::title_from(&text);
                 }
                 self.conversation.touch();
                 self.save() && self.publish_conversation().await && self.answer().await
@@ -341,19 +370,23 @@ impl Worker {
                         Ok(mut other) => {
                             other.title = title;
                             if let Err(e) = store.save(&other) {
-                                return self.fail(&e.to_string());
+                                return self.fail(&e.to_string(), None, "other");
                             }
                         }
-                        Err(e) => return self.fail(&e.to_string()),
+                        Err(e) => return self.fail(&e.to_string(), None, "other"),
                     }
                 }
                 self.publish_list() && self.publish_conversation().await
+            }
+            Command::ServerContext(context) => {
+                self.server_context = context;
+                self.publish_meter().await
             }
             Command::Remove(id) => {
                 if let Some(store) = &self.store
                     && let Err(e) = store.delete(&id)
                 {
-                    return self.fail(&e.to_string());
+                    return self.fail(&e.to_string(), None, "other");
                 }
                 if id == self.conversation.id {
                     let model = self.conversation.model.clone();
@@ -370,15 +403,21 @@ impl Worker {
             return true;
         };
         let Some(client) = self.client.clone() else {
-            return self.fail("No Ollama server address");
+            return self.fail("No Ollama server address", None, "other");
         };
         let can_think = self.can_think(&model).await;
         let request = self.conversation.request(&model, can_think);
         if !self.set_busy(true) {
             return false;
         }
+        // A model that isn't loaded takes seconds to load before the first
+        // token; say so instead of showing a silent wait.
+        let loading = !client
+            .running_models()
+            .await
+            .is_ok_and(|running| running.iter().any(|m| m.name == model));
         let mut answer = Answer::new(&model);
-        let ending = self.stream(&client, &request, &mut answer).await;
+        let ending = self.stream(&client, &request, &mut answer, loading).await;
         if !self.queue(|mut c| c.as_mut().set_live(QString::from("{}"))) {
             return false;
         }
@@ -397,7 +436,7 @@ impl Worker {
                 if !answer.content.is_empty() || !answer.thinking.is_empty() {
                     self.conversation.push(answer.finish(None));
                 }
-                self.fail(&e.to_string())
+                self.fail_with(&e)
             }
         };
         alive && self.save() && self.set_busy(false) && self.publish_conversation().await
@@ -410,6 +449,7 @@ impl Worker {
         client: &Client,
         request: &ollama::ChatRequest,
         answer: &mut Answer,
+        loading: bool,
     ) -> Ending {
         // The request borrows `answer` through its callback, so updates
         // for the page are read from a shared copy.
@@ -437,7 +477,7 @@ impl Worker {
                         Some(_) => {}
                     },
                     _ = flush.tick() => {
-                        let live = live_json(&shared.borrow()).to_string();
+                        let live = live_json(&shared.borrow(), loading).to_string();
                         if qt_thread.queue(move |mut c| c.as_mut().set_live(QString::from(&live))).is_err() {
                             break Ending::Closed;
                         }
@@ -475,7 +515,7 @@ impl Worker {
                     self.thinks.clear();
                 }
                 Err(e) => {
-                    self.fail(&e.to_string());
+                    self.fail_with(&e);
                 }
             }
         }
@@ -498,7 +538,11 @@ impl Worker {
         match &self.store {
             Some(store) => match store.save(&self.conversation) {
                 Ok(()) => true,
-                Err(e) => self.fail(&format!("Could not save this conversation: {e}")),
+                Err(e) => self.fail(
+                    &format!("Could not save this conversation: {e}"),
+                    None,
+                    "other",
+                ),
             },
             None => true,
         }
@@ -533,7 +577,7 @@ impl Worker {
             return false;
         }
         match problem {
-            Some(p) => self.fail(&p),
+            Some(p) => self.fail(&p, None, "other"),
             None => true,
         }
     }
@@ -549,18 +593,43 @@ impl Worker {
             if *c.can_think() != can_think {
                 c.as_mut().set_can_think(can_think);
             }
-        })
+        }) && self.publish_meter().await
+    }
+
+    /// How full the context is, and which messages fell out of it.
+    async fn publish_meter(&mut self) -> bool {
+        let (Some(model), Some(client)) = (self.conversation.model.clone(), &self.client) else {
+            return self.queue(|mut c| c.as_mut().set_meter(QString::from("{}")));
+        };
+        let meter = match chat::context_limit(client, &model, self.server_context).await {
+            Ok((limit, source)) => json!({
+                "used": self.conversation.context_used(),
+                "limit": limit,
+                "source": source.name(),
+                "firstVisible": self.conversation.first_visible(limit),
+            }),
+            // No server: nothing to measure against.
+            Err(_) => json!({}),
+        }
+        .to_string();
+        self.queue(move |mut c| c.as_mut().set_meter(QString::from(&meter)))
     }
 
     fn set_busy(&self, busy: bool) -> bool {
         self.queue(move |mut c| c.as_mut().set_busy(busy))
     }
 
-    fn fail(&self, message: &str) -> bool {
+    /// Shows a failed request in plain words.
+    fn fail_with(&self, error: &OllamaError) -> bool {
+        let p = chat::problem(error);
+        self.fail(&p.message, p.hint.as_deref(), p.kind.name())
+    }
+
+    fn fail(&self, message: &str, hint: Option<&str>, kind: &str) -> bool {
         // The time tells repeated errors apart, so a closed one can
         // show again when it happens again.
-        let at = armillary_core::chat::now_ms();
-        let text = json!({ "message": message, "at": at }).to_string();
+        let at = chat::now_ms();
+        let text = json!({ "message": message, "hint": hint, "kind": kind, "at": at }).to_string();
         self.queue(move |mut c| c.as_mut().set_error(QString::from(&text)))
     }
 
@@ -569,11 +638,13 @@ impl Worker {
     }
 }
 
-fn live_json(answer: &Answer) -> Value {
+fn live_json(answer: &Answer, loading: bool) -> Value {
     json!({
+        "loading": loading,
         "content": answer.content,
         "display": markdown_with_line_breaks(&answer.content),
         "thinking": answer.thinking,
+        "thinkingDisplay": markdown_with_line_breaks(&answer.thinking),
         "thinkingNow": answer.is_thinking(),
         "thinkingMs": answer.thinking_time().map(|d| d.as_millis() as u64),
         "waiting": answer.waiting_for_first_token(),
@@ -600,6 +671,7 @@ fn message_json(m: &Message) -> Value {
         // What the page renders; `content` is what Copy copies.
         "display": markdown_with_line_breaks(&m.content),
         "thinking": m.thinking,
+        "thinkingDisplay": markdown_with_line_breaks(&m.thinking),
         "model": m.model,
         "stopped": m.stopped,
         "stats": m.stats.as_ref().map(|s| json!({

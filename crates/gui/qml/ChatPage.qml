@@ -17,6 +17,16 @@ Kirigami.Page {
     readonly property var models: JSON.parse(chat.models)
     readonly property var live: JSON.parse(chat.live)
     readonly property var error: JSON.parse(chat.error)
+    readonly property var meter: JSON.parse(chat.meter)
+    readonly property bool ownServer: ["starting", "running", "stopping"].includes(server.state)
+    // Why the last failure happened, if Armillary's server log knows.
+    property string logExplanation: ""
+    function tokens(n) {
+        return Number(n).toLocaleString(Qt.locale(), "f", 0)
+    }
+    function seconds(ms) {
+        return ms < 10000 ? (ms / 1000).toFixed(1) + " s" : Math.round(ms / 1000) + " s"
+    }
     readonly property bool streaming: live.elapsedMs !== undefined
     readonly property var lastMessage: messages.length > 0 ? messages[messages.length - 1] : null
     // Your last message can be edited while it has no answer, or after
@@ -88,8 +98,10 @@ Kirigami.Page {
 
         // ── Conversations ──
         QQC2.ScrollView {
-            Layout.preferredWidth: Kirigami.Units.gridUnit * 13
+            // Narrower on a narrow window, so the chat keeps its room.
+            Layout.preferredWidth: Kirigami.Units.gridUnit * (page.width > Kirigami.Units.gridUnit * 45 ? 13 : 9)
             Layout.fillHeight: true
+            QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
 
             ListView {
                 id: conversationList
@@ -166,6 +178,9 @@ Kirigami.Page {
         ColumnLayout {
             Layout.fillWidth: true
             Layout.fillHeight: true
+            // Take the space that is left, however wide a message is.
+            Layout.preferredWidth: 0
+            Layout.minimumWidth: 0
             spacing: 0
 
             RowLayout {
@@ -173,7 +188,9 @@ Kirigami.Page {
                 Layout.margins: Kirigami.Units.smallSpacing
 
                 QQC2.ComboBox {
-                    Layout.preferredWidth: Kirigami.Units.gridUnit * 16
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: Kirigami.Units.gridUnit * 6
+                    Layout.maximumWidth: Kirigami.Units.gridUnit * 16
                     model: page.models
                     enabled: !page.chat.busy
                     currentIndex: page.models.indexOf(page.conversation.model ?? "")
@@ -189,7 +206,47 @@ Kirigami.Page {
                     QQC2.ToolTip.text: "Let the model reason before it answers. Off is faster."
                     QQC2.ToolTip.visible: hovered
                 }
-                Item { Layout.fillWidth: true }
+                // ── Context meter ──
+                ColumnLayout {
+                    id: meterBox
+                    visible: page.meter.limit !== undefined
+                    spacing: 0
+                    readonly property real share: page.meter.used ? page.meter.used / page.meter.limit : 0
+                    readonly property bool high: share >= 0.8
+
+                    QQC2.Label {
+                        Layout.alignment: Qt.AlignRight
+                        font: Kirigami.Theme.smallFont
+                        color: meterBox.high ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.textColor
+                        text: (page.meter.used ? page.tokens(page.meter.used) : "—") + " / " + page.tokens(page.meter.limit ?? 0) + " tokens"
+                    }
+                    QQC2.ProgressBar {
+                        Layout.preferredWidth: Kirigami.Units.gridUnit * 7
+                        from: 0
+                        to: 1
+                        value: Math.min(1, meterBox.share)
+                    }
+                    HoverHandler { id: meterHover }
+                    QQC2.ToolTip.visible: meterHover.hovered
+                    QQC2.ToolTip.text: {
+                        const source = {
+                            loaded: "the context the model is loaded with",
+                            modelfile: "the model's own num_ctx",
+                            server: "the server's default context (OLLAMA_CONTEXT_LENGTH)",
+                            default: "Ollama's default for your GPU"
+                        }[page.meter.source] ?? ""
+                        return "How much of the model's context this conversation fills, after the last answer. The limit is " + source + ". "
+                            + "When it is full, Ollama silently stops showing the model the oldest messages."
+                    }
+                }
+                QQC2.ToolButton {
+                    visible: meterBox.visible && meterBox.high
+                    icon.name: "view-statistics"
+                    text: "Plan"
+                    QQC2.ToolTip.text: "See what a longer context would cost in memory"
+                    QQC2.ToolTip.visible: hovered
+                    onClicked: applicationWindow().showPlanner(page.conversation.model, page.meter.limit * 2)
+                }
             }
 
             Kirigami.InlineMessage {
@@ -210,10 +267,19 @@ Kirigami.Page {
             Kirigami.InlineMessage {
                 Layout.fillWidth: true
                 Layout.margins: Kirigami.Units.smallSpacing
+                // The no-server banner above already covers that case.
                 visible: !!page.error.message && page.error.at !== page.dismissedError
+                    && !(page.error.kind === "noServer" && page.serverDown)
                 type: Kirigami.MessageType.Error
-                text: page.error.message ?? ""
+                text: [page.error.message ?? "",
+                       page.logExplanation || (page.error.hint ?? "")].filter(t => t).join("\n")
                 actions: [
+                    Kirigami.Action {
+                        text: "Show log"
+                        icon.name: "text-x-log"
+                        visible: page.ownServer && page.error.kind === "ollama"
+                        onTriggered: applicationWindow().showServer()
+                    },
                     Kirigami.Action {
                         icon.name: "dialog-close"
                         text: "Dismiss"
@@ -226,9 +292,11 @@ Kirigami.Page {
             QQC2.ScrollView {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
 
                 ListView {
                     id: messageView
+                    contentWidth: width
 
                     // Follow new text until the user scrolls up.
                     property bool follow: true
@@ -261,6 +329,7 @@ Kirigami.Page {
                         message: modelData
                         isLast: index === page.messages.length - 1
                         editable: index === page.editableIndex
+                        dropMarker: index > 0 && index === (page.meter.firstVisible ?? 0)
                     }
 
                     // The answer being written.
@@ -274,6 +343,7 @@ Kirigami.Page {
                             content: page.live.content ?? "",
                             display: page.live.display ?? "",
                             thinking: page.live.thinking ?? "",
+                            thinkingDisplay: page.live.thinkingDisplay ?? "",
                             model: page.conversation.model,
                             stopped: false,
                             stats: null
@@ -302,6 +372,7 @@ Kirigami.Page {
 
                 QQC2.ScrollView {
                     Layout.fillWidth: true
+                    Layout.minimumWidth: Kirigami.Units.gridUnit * 6
                     Layout.maximumHeight: Kirigami.Units.gridUnit * 10
                     QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
 
@@ -309,8 +380,10 @@ Kirigami.Page {
                         id: input
                         wrapMode: TextEdit.Wrap
                         placeholderText: page.editing ? "Edit your message…"
-                            : page.conversation.model ? "Message " + page.conversation.model + "  (Enter sends, Shift+Enter for a new line)"
+                            : page.conversation.model ? "Message " + page.conversation.model
                             : "Choose a model first"
+                        QQC2.ToolTip.text: "Enter sends; Shift+Enter starts a new line"
+                        QQC2.ToolTip.visible: hovered && text === ""
                         enabled: !!page.conversation.model
                         Keys.onReturnPressed: event => page.enterPressed(event)
                         Keys.onEnterPressed: event => page.enterPressed(event)
@@ -336,16 +409,81 @@ Kirigami.Page {
     }
 
     // One message: yours on a tinted card, the model's in full width with
-    // its Markdown rendered.
+    // its Markdown rendered, its reasoning folded away above it and how it
+    // went written small below it.
     component MessageItem: ColumnLayout {
         id: item
         property var message: ({})
         property bool isLast: false
         property bool isLive: false
         property bool editable: false
+        // Ollama no longer shows the model anything above this message.
+        property bool dropMarker: false
         readonly property bool mine: message.role === "user"
+        readonly property var stats: message.stats ?? null
+        readonly property bool hasThinking: (message.thinking ?? "") !== ""
+        // While the model thinks, its reasoning is open; afterwards it folds
+        // away, and a click opens it again.
+        property bool thinkingOpen: false
+        readonly property bool showThinking: isLive ? page.live.thinkingNow === true : thinkingOpen
 
         spacing: Kirigami.Units.smallSpacing
+
+        RowLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            Layout.bottomMargin: Kirigami.Units.largeSpacing
+            visible: item.dropMarker
+            Kirigami.Separator { Layout.fillWidth: true }
+            QQC2.Label {
+                text: "The model can no longer see the messages above (estimated)"
+                font: Kirigami.Theme.smallFont
+                color: Kirigami.Theme.neutralTextColor
+                QQC2.ToolTip.text: "The conversation is longer than the model's context, so Ollama leaves out the oldest messages. A larger num_ctx (Tune) or a new chat helps."
+                QQC2.ToolTip.visible: markerHover.hovered
+                HoverHandler { id: markerHover }
+            }
+            Kirigami.Separator { Layout.fillWidth: true }
+        }
+
+        // ── Thinking ──
+        QQC2.ToolButton {
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            visible: !item.mine && item.hasThinking
+            icon.name: item.showThinking ? "go-down-symbolic" : "go-next-symbolic"
+            font: Kirigami.Theme.smallFont
+            text: {
+                if (item.isLive && page.live.thinkingNow)
+                    return "Thinking… " + page.seconds(page.live.thinkingMs ?? 0)
+                const ms = item.isLive ? page.live.thinkingMs : item.stats?.thinkingMs
+                return ms ? "Thought for " + page.seconds(ms) : "Reasoning"
+            }
+            onClicked: item.thinkingOpen = !item.thinkingOpen
+        }
+        QQC2.Label {
+            Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.gridUnit * 2
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            visible: !item.mine && item.hasThinking && item.showThinking
+            // Models write their reasoning in Markdown too.
+            text: item.message.thinkingDisplay ?? item.message.thinking ?? ""
+            textFormat: Text.MarkdownText
+            wrapMode: Text.Wrap
+            font: Kirigami.Theme.smallFont
+            opacity: 0.7
+        }
+
+        // While nothing has arrived yet: loading or reading.
+        QQC2.Label {
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            visible: item.isLive && page.live.waiting === true
+            opacity: 0.7
+            text: (page.live.loading
+                    ? "Loading " + (page.conversation.model ?? "the model") + " into memory… "
+                    : "Reading the conversation… ")
+                + page.seconds(page.live.elapsedMs ?? 0)
+        }
 
         Rectangle {
             Layout.fillWidth: !item.mine
@@ -353,6 +491,7 @@ Kirigami.Page {
             Layout.leftMargin: item.mine ? Kirigami.Units.gridUnit * 4 : Kirigami.Units.largeSpacing
             Layout.rightMargin: Kirigami.Units.largeSpacing
             Layout.maximumWidth: item.width - Layout.leftMargin - Layout.rightMargin
+            visible: (item.message.content ?? "") !== "" || !item.isLive
             implicitWidth: body.implicitWidth + Kirigami.Units.largeSpacing * 2
             implicitHeight: body.implicitHeight + Kirigami.Units.largeSpacing * 2
             radius: Kirigami.Units.cornerRadius
@@ -364,9 +503,7 @@ Kirigami.Page {
                 anchors.margins: Kirigami.Units.largeSpacing
                 // Plain text for your own messages: what you typed is what you see.
                 textFormat: item.mine ? TextEdit.PlainText : TextEdit.MarkdownText
-                text: item.isLive && item.message.content === ""
-                    ? (page.live.waiting ? "…" : "")
-                    : item.mine ? item.message.content : (item.message.display ?? item.message.content)
+                text: item.mine ? item.message.content : (item.message.display ?? item.message.content)
                 wrapMode: TextEdit.Wrap
                 readOnly: true
                 selectByMouse: true
@@ -386,9 +523,28 @@ Kirigami.Page {
 
             QQC2.Label {
                 visible: !item.mine
+                Layout.maximumWidth: item.width - Kirigami.Units.gridUnit * 8
+                wrapMode: Text.Wrap
                 font: Kirigami.Theme.smallFont
                 opacity: 0.6
-                text: [item.message.model ?? "", item.message.stopped ? "stopped" : ""].filter(s => s).join("  ·  ")
+                text: {
+                    const s = item.stats
+                    const parts = [item.message.model ?? ""]
+                    if (s) {
+                        parts.push(page.tokens(s.outputTokens) + " tokens")
+                        if (s.tokensPerSecond) parts.push(s.tokensPerSecond.toFixed(1) + " tok/s")
+                        parts.push(page.seconds(s.firstTokenMs) + " to first token")
+                    }
+                    if (item.message.stopped) parts.push("stopped")
+                    if (s && s.doneReason === "length") parts.push("cut off at the length limit")
+                    return parts.filter(t => t).join("  ·  ")
+                }
+                HoverHandler { id: statsHover }
+                QQC2.ToolTip.visible: statsHover.hovered && !!item.stats
+                QQC2.ToolTip.text: item.stats
+                    ? "Tokens include any thinking. Time to first token includes loading the model and reading the conversation ("
+                      + page.tokens(item.stats.promptTokens) + " tokens)."
+                    : ""
             }
             QQC2.ToolButton {
                 icon.name: "edit-copy"
@@ -422,6 +578,21 @@ Kirigami.Page {
                 QQC2.ToolTip.visible: hovered
                 onClicked: page.chat.regenerate()
             }
+        }
+    }
+
+    Connections {
+        target: page.chat
+        function onErrorChanged() {
+            page.logExplanation = page.error.kind === "ollama" && page.ownServer ? page.server.recentExplanation() : ""
+        }
+    }
+    Connections {
+        // The log can arrive a moment after the failed request.
+        target: page.server
+        enabled: page.error.kind === "ollama" && page.ownServer && page.logExplanation === ""
+        function onLogAppended() {
+            page.logExplanation = page.server.recentExplanation()
         }
     }
 

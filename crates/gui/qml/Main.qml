@@ -40,6 +40,7 @@ Kirigami.ApplicationWindow {
 
     Chat {
         id: chat
+        serverContext: JSON.parse(server.effective).contextLength ?? 0
     }
 
     // ── Quitting stops Armillary's own server (ADR 0005) ──

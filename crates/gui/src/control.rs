@@ -52,8 +52,8 @@ pub mod qobject {
         #[qproperty(QString, settings)]
         /// `ollama` executables on PATH: `[{path, version}]`.
         #[qproperty(QString, binaries)]
-        /// Cache type and parallel count of whatever server answers, for
-        /// the planner: `{cacheType, parallel, source}`.
+        /// Settings of whatever server answers, for the planner and the
+        /// chat meter: `{cacheType, parallel, contextLength, source}`.
         #[qproperty(QString, effective)]
         /// Models loaded in Armillary's own server.
         #[qproperty(i32, loaded_models)]
@@ -92,6 +92,11 @@ pub mod qobject {
         /// opens while the server already runs.
         #[qinvokable]
         fn log_lines(self: &Self) -> QString;
+
+        /// The explanation for the newest known failure in the recent log,
+        /// or "" if there is none. Lets the chat say why a model failed.
+        #[qinvokable]
+        fn recent_explanation(self: &Self) -> QString;
     }
 
     impl cxx_qt::Threading for ServerControl {}
@@ -173,6 +178,11 @@ impl qobject::ServerControl {
 
     pub fn log_text(&self) -> QString {
         QString::from(&self.rust().log.text())
+    }
+
+    pub fn recent_explanation(&self) -> QString {
+        let explanation = self.rust().log.tail(300).filter_map(log::explain).last();
+        QString::from(explanation.unwrap_or_default())
     }
 
     pub fn log_lines(&self) -> QString {
@@ -642,11 +652,16 @@ impl Worker {
             State::External => (self.outside_settings.as_ref(), "outside"),
             _ => (None, "default"),
         };
-        let (cache, parallel, source) = match settings {
-            Some(s) => (s.cache_type(), s.parallel(), source),
-            None => (CacheType::F16, 1, "default"),
+        let (cache, parallel, context, source) = match settings {
+            Some(s) => (s.cache_type(), s.parallel(), s.context_length, source),
+            None => (CacheType::F16, 1, None, "default"),
         };
-        json!({ "cacheType": cache.name(), "parallel": parallel, "source": source })
+        json!({
+            "cacheType": cache.name(),
+            "parallel": parallel,
+            "contextLength": context,
+            "source": source,
+        })
     }
 }
 
