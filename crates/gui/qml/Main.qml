@@ -53,7 +53,15 @@ Kirigami.ApplicationWindow {
         server.stop()
     }
 
+    // Unsaved chats are lost on quit, so ask once before anything else.
+    property bool unsavedConfirmed: false
+
     onClosing: close => {
+        if (chat.unsavedCount > 0 && !unsavedConfirmed) {
+            close.accepted = false
+            unsavedDialog.open()
+            return
+        }
         if (!ownServer)
             return
         close.accepted = false
@@ -71,6 +79,26 @@ Kirigami.ApplicationWindow {
             if (root.quitting && !root.ownServer)
                 Qt.quit()
         }
+    }
+
+    Kirigami.PromptDialog {
+        id: unsavedDialog
+        title: "Quit without saving?"
+        subtitle: chat.unsavedCount === 1
+            ? "One chat isn't saved and will be lost. Switch on Save in it to keep it."
+            : chat.unsavedCount + " chats aren't saved and will be lost. Switch on Save in them to keep them."
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: "Quit"
+                icon.name: "application-exit"
+                onTriggered: {
+                    unsavedDialog.close()
+                    root.unsavedConfirmed = true
+                    root.close()
+                }
+            }
+        ]
     }
 
     Kirigami.PromptDialog {

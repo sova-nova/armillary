@@ -89,6 +89,15 @@ Kirigami.Page {
             tooltip: "Change this model's settings in the parameter editor"
             enabled: !!page.conversation.model
             onTriggered: applicationWindow().showTuner(page.conversation.model)
+        },
+        Kirigami.Action {
+            text: "Save new chats automatically"
+            icon.name: "document-save"
+            displayHint: Kirigami.DisplayHint.AlwaysHide
+            checkable: true
+            checked: page.chat.saveByDefault
+            tooltip: "When off, a new chat stays in memory until you switch on Save for it"
+            onTriggered: page.chat.setDefaultSaving(checked)
         }
     ]
 
@@ -130,7 +139,8 @@ Kirigami.Page {
                             }
                             QQC2.Label {
                                 Layout.fillWidth: true
-                                text: entry.modelData.model ?? ""
+                                text: entry.modelData.saved ? (entry.modelData.model ?? "")
+                                    : "not saved  ·  " + (entry.modelData.model ?? "")
                                 elide: Text.ElideRight
                                 font: Kirigami.Theme.smallFont
                                 opacity: 0.6
@@ -196,6 +206,26 @@ Kirigami.Page {
                     currentIndex: page.models.indexOf(page.conversation.model ?? "")
                     displayText: currentIndex < 0 ? "Choose a model" : currentText
                     onActivated: index => page.chat.setModel(page.models[index])
+                }
+                QQC2.Switch {
+                    id: saveSwitch
+                    text: "Save"
+                    enabled: !page.chat.busy
+                    checked: page.chat.saved
+                    QQC2.ToolTip.text: page.chat.saved
+                        ? "This chat is saved on this computer as it grows"
+                        : "This chat is only in memory and is gone when you quit"
+                    QQC2.ToolTip.visible: hovered
+                    onToggled: {
+                        // The switch shows the real state; changing it goes
+                        // through the chat, and switching off asks first.
+                        const wanted = checked
+                        checked = Qt.binding(() => page.chat.saved)
+                        if (!wanted && page.messages.length > 0)
+                            unsaveDialog.open()
+                        else
+                            page.chat.setSavedNow(wanted)
+                    }
                 }
                 QQC2.Switch {
                     text: "Think"
@@ -356,7 +386,9 @@ Kirigami.Page {
                         visible: page.messages.length === 0 && !page.streaming
                         icon.name: "dialog-messages"
                         text: page.conversation.model ? "Ask " + page.conversation.model + " something" : "Choose a model to start"
-                        explanation: "Conversations are saved on this computer only, in ~/.local/share/armillary."
+                        explanation: page.chat.saved
+                            ? "This chat will be saved on this computer only, in ~/.local/share/armillary."
+                            : "This chat won't be saved: it stays in memory until you quit. Switch on Save to keep it."
                     }
                 }
             }
@@ -612,6 +644,23 @@ Kirigami.Page {
             id: renameField
             onAccepted: renameDialog.accept()
         }
+    }
+
+    Kirigami.PromptDialog {
+        id: unsaveDialog
+        title: "Stop saving this chat?"
+        subtitle: "Its saved copy will be deleted. The chat stays open until you quit Armillary, then it is gone."
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: "Delete saved copy"
+                icon.name: "edit-delete"
+                onTriggered: {
+                    unsaveDialog.close()
+                    page.chat.setSavedNow(false)
+                }
+            }
+        ]
     }
 
     Kirigami.PromptDialog {

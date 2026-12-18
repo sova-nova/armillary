@@ -71,16 +71,9 @@ impl JsonStore {
         JsonStore { dir: dir.into() }
     }
 
-    /// `$XDG_DATA_HOME/armillary/conversations`, falling back to
-    /// `~/.local/share/armillary/conversations`.
+    /// `~/.local/share/armillary/conversations`, or under `$XDG_DATA_HOME`.
     pub fn default_dir() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME").map(|h| Path::new(&h).join(".local").join("share"))
-            })?;
-        Some(base.join("armillary").join("conversations"))
+        Some(crate::paths::data_dir()?.join("conversations"))
     }
 
     pub fn dir(&self) -> &Path {

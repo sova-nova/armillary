@@ -5,6 +5,7 @@
 //! same logic can later drive a command-line chat or an agent harness.
 
 mod answer;
+pub mod settings;
 pub mod store;
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -15,6 +16,7 @@ use crate::ollama::{ChatMessage, ChatRequest, Client, OllamaError};
 use crate::{estimate, hardware};
 
 pub use answer::Answer;
+pub use settings::ChatSettings;
 pub use store::{ConversationStore, JsonStore, Listing, StoreError, Summary};
 
 /// The format version written to every saved conversation. A file with a

@@ -161,7 +161,7 @@ The reasoning behind these choices is recorded in [`docs/adr/`](docs/adr).
 
 1. **Import helper (CLI)**: done.
 2. **Resource and tuning dashboard** (done, as a KDE desktop app): loaded models with their GPU/CPU split and memory gauges, a planner that estimates memory for any context length, a parameter editor that saves tuned variants of a model, and a server page that starts `ollama serve` with the settings you pick (flash attention, KV cache type, keep-alive and more) and shows its log.
-3. **Chat and agent front end**: streaming chat over Ollama's API, later a UI for agent tool calls and approvals.
+3. **Chat and agent front end** (in progress): streaming chat with a stop button, the model's thinking, a context meter that shows when Ollama starts dropping old messages, speed figures, and conversations saved locally (or kept in memory only, per chat). Later: a UI for agent tool calls and approvals.
 4. **Fedora packaging**: COPR and possibly Flatpak.
 
 ## Contributing

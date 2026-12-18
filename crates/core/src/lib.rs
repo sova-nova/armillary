@@ -14,6 +14,7 @@ pub mod hardware;
 pub mod import;
 pub mod model_info;
 pub mod ollama;
+pub mod paths;
 pub mod server;
 pub mod system;
 pub mod tune;

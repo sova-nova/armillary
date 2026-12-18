@@ -74,14 +74,9 @@ pub enum SettingsError {
     Write { path: PathBuf, source: io::Error },
 }
 
-/// `$XDG_CONFIG_HOME/armillary/server.toml`, falling back to
-/// `~/.config/armillary/server.toml`.
+/// `~/.config/armillary/server.toml`, or under `$XDG_CONFIG_HOME`.
 pub fn config_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")))?;
-    Some(base.join("armillary").join("server.toml"))
+    Some(crate::paths::config_dir()?.join("server.toml"))
 }
 
 impl ServerSettings {

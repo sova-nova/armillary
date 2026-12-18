@@ -8,11 +8,12 @@
 //! token.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
 use armillary_core::chat::{
-    self, Answer, Conversation, ConversationStore, JsonStore, Message, Role,
+    self, Answer, ChatSettings, Conversation, ConversationStore, JsonStore, Message, Role,
     markdown_with_line_breaks,
 };
 use armillary_core::ollama::{self, ChatDone, Client, OllamaError};
@@ -57,6 +58,12 @@ pub mod qobject {
         /// The server's OLLAMA_CONTEXT_LENGTH, set by QML from the Server
         /// page; 0 when unknown or unset.
         #[qproperty(i32, server_context)]
+        /// Whether the open conversation is saved on disk as it grows.
+        #[qproperty(bool, saved)]
+        /// Whether new chats are saved: the app-wide default.
+        #[qproperty(bool, save_by_default)]
+        /// Chats with messages that exist only in memory, lost on quit.
+        #[qproperty(i32, unsaved_count)]
         type Chat = super::ChatRust;
 
         /// Re-reads installed models and saved conversations.
@@ -86,6 +93,13 @@ pub mod qobject {
         fn rename(self: Pin<&mut Self>, id: &QString, title: &QString);
         #[qinvokable]
         fn remove(self: Pin<&mut Self>, id: &QString);
+        /// Saves the open chat from now on, or deletes its saved copy and
+        /// keeps it in memory only. QML asks before turning it off.
+        #[qinvokable]
+        fn set_saved_now(self: Pin<&mut Self>, saved: bool);
+        /// The app-wide default for new chats, kept in chat.toml.
+        #[qinvokable]
+        fn set_default_saving(self: Pin<&mut Self>, saved: bool);
     }
 
     impl cxx_qt::Threading for Chat {}
@@ -102,6 +116,9 @@ pub struct ChatRust {
     error: QString,
     meter: QString,
     server_context: i32,
+    saved: bool,
+    save_by_default: bool,
+    unsaved_count: i32,
     commands: Option<UnboundedSender<Command>>,
 }
 
@@ -117,6 +134,9 @@ impl Default for ChatRust {
             error: QString::from("{}"),
             meter: QString::from("{}"),
             server_context: 0,
+            saved: true,
+            save_by_default: true,
+            unsaved_count: 0,
             commands: None,
         }
     }
@@ -135,6 +155,8 @@ enum Command {
     Rename(String, String),
     Remove(String),
     ServerContext(Option<u64>),
+    SetSaved(bool),
+    SetDefaultSaving(bool),
 }
 
 impl qobject::Chat {
@@ -182,6 +204,12 @@ impl qobject::Chat {
     }
     pub fn remove(self: Pin<&mut Self>, id: &QString) {
         self.command(Command::Remove(id.to_string()));
+    }
+    pub fn set_saved_now(self: Pin<&mut Self>, saved: bool) {
+        self.command(Command::SetSaved(saved));
+    }
+    pub fn set_default_saving(self: Pin<&mut Self>, saved: bool) {
+        self.command(Command::SetDefaultSaving(saved));
     }
 }
 
@@ -231,6 +259,13 @@ struct Worker {
     /// Whether each model lists the "thinking" capability, as asked.
     thinks: HashMap<String, bool>,
     server_context: Option<u64>,
+    /// Whether the open conversation is kept on disk.
+    saved: bool,
+    /// Chats that are not saved and not open, by id. They live until the
+    /// app quits, which warns about them.
+    memory: HashMap<String, Conversation>,
+    settings: ChatSettings,
+    settings_path: Option<PathBuf>,
 }
 
 impl Worker {
@@ -240,6 +275,12 @@ impl Worker {
             Ok(client) => (Some(client), None),
             Err(e) => (None, Some(e.to_string())),
         };
+        let settings_path = chat::settings::config_path();
+        let (settings, settings_error) = match settings_path.as_deref().map(ChatSettings::load) {
+            Some(Ok(settings)) => (settings, None),
+            Some(Err(e)) => (ChatSettings::default(), Some(e)),
+            None => (ChatSettings::default(), None),
+        };
         let mut worker = Worker {
             qt_thread,
             commands,
@@ -248,7 +289,18 @@ impl Worker {
             conversation: Conversation::new(None),
             thinks: HashMap::new(),
             server_context: None,
+            saved: settings.save_by_default,
+            memory: HashMap::new(),
+            settings,
+            settings_path,
         };
+        if let Some(e) = settings_error {
+            worker.fail(
+                &format!("Chat settings could not be read, so the defaults apply: {e}"),
+                None,
+                "other",
+            );
+        }
         if let Some(e) = client_error {
             worker.fail(&e, None, "other");
         }
@@ -280,18 +332,26 @@ impl Worker {
                 self.publish_conversation().await
             }
             Command::New => {
-                let model = self.conversation.model.clone();
-                self.conversation = Conversation::new(model);
-                self.publish_conversation().await
+                self.start_new(true);
+                self.publish_list() && self.publish_conversation().await
             }
             Command::Open(id) => {
-                let Some(store) = &self.store else {
+                if id == self.conversation.id {
                     return true;
+                }
+                let opened = match self.memory.remove(&id) {
+                    Some(conversation) => Ok((conversation, false)),
+                    None => match &self.store {
+                        Some(store) => store.load(&id).map(|c| (c, true)),
+                        None => return true,
+                    },
                 };
-                match store.load(&id) {
-                    Ok(conversation) => {
+                match opened {
+                    Ok((conversation, saved)) => {
+                        self.stash_current();
                         self.conversation = conversation;
-                        self.publish_conversation().await
+                        self.saved = saved;
+                        self.publish_list() && self.publish_conversation().await
                     }
                     Err(e) => self.fail(&e.to_string(), None, "other"),
                 }
@@ -365,6 +425,8 @@ impl Worker {
                 if id == self.conversation.id {
                     self.conversation.title = title;
                     self.save_if_started();
+                } else if let Some(other) = self.memory.get_mut(&id) {
+                    other.title = title;
                 } else if let Some(store) = &self.store {
                     match store.load(&id) {
                         Ok(mut other) => {
@@ -383,16 +445,54 @@ impl Worker {
                 self.publish_meter().await
             }
             Command::Remove(id) => {
-                if let Some(store) = &self.store
+                let on_disk = if id == self.conversation.id {
+                    self.saved
+                } else {
+                    self.memory.remove(&id).is_none()
+                };
+                if on_disk
+                    && let Some(store) = &self.store
                     && let Err(e) = store.delete(&id)
                 {
                     return self.fail(&e.to_string(), None, "other");
                 }
                 if id == self.conversation.id {
-                    let model = self.conversation.model.clone();
-                    self.conversation = Conversation::new(model);
+                    self.start_new(false);
                 }
                 self.publish_list() && self.publish_conversation().await
+            }
+            Command::SetSaved(saved) => {
+                if saved == self.saved {
+                    return true;
+                }
+                if saved {
+                    self.saved = true;
+                    if !self.save_if_started() {
+                        self.saved = false;
+                    }
+                } else {
+                    // "Not saved" means not on disk: remove the copy.
+                    if let Some(store) = &self.store
+                        && let Err(e) = store.delete(&self.conversation.id)
+                    {
+                        return self.fail(&e.to_string(), None, "other");
+                    }
+                    self.saved = false;
+                }
+                self.publish_list() && self.publish_conversation().await
+            }
+            Command::SetDefaultSaving(saved) => {
+                self.settings.save_by_default = saved;
+                if let Some(path) = &self.settings_path
+                    && let Err(e) = self.settings.save(path)
+                {
+                    self.fail(&e, None, "other");
+                }
+                // A chat with nothing in it yet follows the new default.
+                if self.conversation.messages.is_empty() {
+                    self.saved = saved;
+                }
+                self.publish_conversation().await
             }
         }
     }
@@ -526,13 +626,33 @@ impl Worker {
             .and_then(|l| l.conversations.into_iter().find_map(|c| c.model))
     }
 
+    /// Opens a fresh chat with the same model, following the default for
+    /// saving. With `keep`, an unsaved open chat stays in memory.
+    fn start_new(&mut self, keep: bool) {
+        if keep {
+            self.stash_current();
+        }
+        let model = self.conversation.model.clone();
+        self.conversation = Conversation::new(model);
+        self.saved = self.settings.save_by_default;
+    }
+
+    /// Keeps the open chat in memory when switching away, if it isn't
+    /// saved and has something in it.
+    fn stash_current(&mut self) {
+        if !self.saved && !self.conversation.messages.is_empty() {
+            let current = self.conversation.clone();
+            self.memory.insert(current.id.clone(), current);
+        }
+    }
+
     /// Saves the open conversation once it has a message.
     fn save(&mut self) -> bool {
         self.save_if_started() && self.publish_list()
     }
 
     fn save_if_started(&mut self) -> bool {
-        if self.conversation.messages.is_empty() {
+        if !self.saved || self.conversation.messages.is_empty() {
             return true;
         }
         match &self.store {
@@ -549,31 +669,46 @@ impl Worker {
     }
 
     fn publish_list(&mut self) -> bool {
-        let Some(store) = &self.store else {
-            return true;
-        };
-        let (list, problem) = match store.list() {
-            Ok(listing) => {
-                let problem = (!listing.unreadable.is_empty()).then(|| {
-                    format!(
-                        "{} saved conversation(s) could not be read: {}",
-                        listing.unreadable.len(),
-                        listing.unreadable[0]
-                    )
-                });
-                let list: Vec<Value> = listing
+        let summary = |c: &Conversation, saved: bool| json!({ "id": c.id, "title": c.title, "updatedAt": c.updated_at, "model": c.model, "saved": saved });
+        // Unsaved chats first come from memory, and the open one if it is
+        // unsaved and has messages.
+        let mut unsaved: Vec<Value> = self.memory.values().map(|c| summary(c, false)).collect();
+        if !self.saved && !self.conversation.messages.is_empty() {
+            unsaved.push(summary(&self.conversation, false));
+        }
+        let unsaved_count = i32::try_from(unsaved.len()).unwrap_or(i32::MAX);
+        let (saved, problem) = match &self.store {
+            None => (Vec::new(), None),
+            Some(store) => match store.list() {
+                Ok(listing) => {
+                    let problem = (!listing.unreadable.is_empty()).then(|| {
+                        format!(
+                            "{} saved conversation(s) could not be read: {}",
+                            listing.unreadable.len(),
+                            listing.unreadable[0]
+                        )
+                    });
+                    let list: Vec<Value> = listing
                     .conversations
                     .iter()
                     .map(|c| {
-                        json!({ "id": c.id, "title": c.title, "updatedAt": c.updated_at, "model": c.model })
+                        json!({ "id": c.id, "title": c.title, "updatedAt": c.updated_at, "model": c.model, "saved": true })
                     })
                     .collect();
-                (list, problem)
-            }
-            Err(e) => (Vec::new(), Some(e.to_string())),
+                    (list, problem)
+                }
+                Err(e) => (Vec::new(), Some(e.to_string())),
+            },
         };
+        let mut list: Vec<Value> = unsaved.into_iter().chain(saved).collect();
+        list.sort_by_key(|c| std::cmp::Reverse(c["updatedAt"].as_u64().unwrap_or(0)));
         let text = Value::Array(list).to_string();
-        if !self.queue(move |mut c| c.as_mut().set_conversations(QString::from(&text))) {
+        if !self.queue(move |mut c| {
+            c.as_mut().set_conversations(QString::from(&text));
+            if *c.unsaved_count() != unsaved_count {
+                c.as_mut().set_unsaved_count(unsaved_count);
+            }
+        }) {
             return false;
         }
         match problem {
@@ -588,10 +723,17 @@ impl Worker {
             None => false,
         };
         let text = conversation_json(&self.conversation).to_string();
+        let (saved, by_default) = (self.saved, self.settings.save_by_default);
         self.queue(move |mut c| {
             c.as_mut().set_conversation(QString::from(&text));
             if *c.can_think() != can_think {
                 c.as_mut().set_can_think(can_think);
+            }
+            if *c.saved() != saved {
+                c.as_mut().set_saved(saved);
+            }
+            if *c.save_by_default() != by_default {
+                c.as_mut().set_save_by_default(by_default);
             }
         }) && self.publish_meter().await
     }
