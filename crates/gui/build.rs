@@ -7,6 +7,7 @@ fn main() {
             "qml/MemoryBar.qml",
             "qml/PlanPage.qml",
             "qml/SegmentBar.qml",
+            "qml/TunePage.qml",
         ]))
         // QApplication (Qt Widgets) is needed for KDE's desktop style, which
         // draws controls with QStyle so they match Breeze.
@@ -17,6 +18,7 @@ fn main() {
             "src/live.rs",
             "src/planner.rs",
             "src/status.rs",
+            "src/tuner.rs",
         ]);
 
     // SAFETY: only adds a warning flag; nothing cxx-qt relies on changes.

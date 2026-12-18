@@ -18,7 +18,7 @@ use crate::display;
 use crate::doctor::{self, Facts, Level, ServerOwner, ServerStatus, StoreRole};
 use crate::gguf::GgufHeader;
 use crate::model_info::ModelInfo;
-use crate::ollama::{Client, OllamaError};
+use crate::ollama::{Client, CreateRequest, OllamaError};
 
 #[derive(Debug, Clone, Default)]
 pub struct ImportOptions {
@@ -401,8 +401,13 @@ pub async fn execute(
         files_map.push((file.file_name.clone(), digest.to_string()));
     }
 
+    let request = CreateRequest {
+        model: plan.name.clone(),
+        files: files_map,
+        ..CreateRequest::default()
+    };
     client
-        .create(&plan.name, &files_map, |status| {
+        .create(&request, |status| {
             report(Event::Creating(status.to_owned()))
         })
         .await

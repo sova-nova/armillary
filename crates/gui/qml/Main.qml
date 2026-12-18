@@ -23,23 +23,42 @@ Kirigami.ApplicationWindow {
         id: live
         // No polling while nobody can see the window, or while the
         // overview is not the page on screen.
-        active: root.visible && root.visibility !== Window.Minimized && overviewAction.checked
+        active: root.visible && root.visibility !== Window.Minimized && root.currentPage === "overview"
     }
 
     Planner {
         id: planner
     }
 
+    Tuner {
+        id: tuner
+    }
+
+    property string currentPage: "overview"
+
     function showOverview() {
+        currentPage = "overview"
         pageStack.clear()
         pageStack.push(overviewPage)
     }
 
-    function showPlanner(model) {
-        if (model)
+    function showPlanner(model, context) {
+        if (model) {
             planner.model = model
+            planner.context = context ?? 0
+        }
+        currentPage = "plan"
         pageStack.clear()
         pageStack.push(planPage, { planner: planner })
+        planner.reload()
+    }
+
+    function showTuner(model, context) {
+        currentPage = "tune"
+        pageStack.clear()
+        pageStack.push(tunePage, { tuner: tuner, planner: planner, pendingContext: context ?? 0 })
+        if (model)
+            tuner.model = model
         planner.reload()
     }
 
@@ -51,19 +70,25 @@ Kirigami.ApplicationWindow {
         showHeaderWhenCollapsed: true
         actions: [
             Kirigami.Action {
-                id: overviewAction
                 text: "Overview"
                 icon.name: "view-list-details"
                 checkable: true
-                checked: true
-                onTriggered: { checked = true; planAction.checked = false; root.showOverview() }
+                checked: root.currentPage === "overview"
+                onTriggered: root.showOverview()
             },
             Kirigami.Action {
-                id: planAction
                 text: "Plan a model"
                 icon.name: "view-statistics"
                 checkable: true
-                onTriggered: { checked = true; overviewAction.checked = false; root.showPlanner("") }
+                checked: root.currentPage === "plan"
+                onTriggered: root.showPlanner("")
+            },
+            Kirigami.Action {
+                text: "Tune a model"
+                icon.name: "configure"
+                checkable: true
+                checked: root.currentPage === "tune"
+                onTriggered: root.showTuner("")
             }
         ]
     }
@@ -71,6 +96,11 @@ Kirigami.ApplicationWindow {
     Component {
         id: planPage
         PlanPage {}
+    }
+
+    Component {
+        id: tunePage
+        TunePage {}
     }
 
     readonly property var snap: JSON.parse(live.snapshot)
@@ -194,11 +224,15 @@ Kirigami.ApplicationWindow {
                                 icon.name: "view-statistics"
                                 QQC2.ToolTip.text: "Estimate memory for this model at other context sizes"
                                 QQC2.ToolTip.visible: hovered
-                                onClicked: {
-                                    planAction.checked = true
-                                    overviewAction.checked = false
-                                    root.showPlanner(card.modelData.name)
-                                }
+                                onClicked: root.showPlanner(card.modelData.name)
+                            }
+
+                            QQC2.Button {
+                                text: "Tune"
+                                icon.name: "configure"
+                                QQC2.ToolTip.text: "Change this model's settings and save them as a variant"
+                                QQC2.ToolTip.visible: hovered
+                                onClicked: root.showTuner(card.modelData.name)
                             }
 
                             QQC2.Button {

@@ -31,6 +31,13 @@ Kirigami.ScrollablePage {
     title: "Plan a model"
     actions: [
         Kirigami.Action {
+            text: "Use this context"
+            icon.name: "configure"
+            tooltip: "Open the parameter editor with this context length filled in"
+            enabled: page.ready
+            onTriggered: applicationWindow().showTuner(page.r.model, page.r.context)
+        },
+        Kirigami.Action {
             text: "Reload"
             icon.name: "view-refresh"
             onTriggered: page.planner.reload()

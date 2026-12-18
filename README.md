@@ -159,7 +159,7 @@ The reasoning behind these choices is recorded in [`docs/adr/`](docs/adr).
 ## Roadmap
 
 1. **Import helper (CLI)**: done.
-2. **Resource and tuning dashboard** (in progress, as a KDE desktop app): loaded models with their GPU/CPU split and memory gauges, and a planner that estimates memory for any context length (done); editing model parameters and recreating the model, and starting a tuned `ollama serve` (next).
+2. **Resource and tuning dashboard** (in progress, as a KDE desktop app): loaded models with their GPU/CPU split and memory gauges, a planner that estimates memory for any context length, and a parameter editor that saves tuned variants of a model (done); starting a tuned `ollama serve` (next).
 3. **Chat and agent front end**: streaming chat over Ollama's API, later a UI for agent tool calls and approvals.
 4. **Fedora packaging**: COPR and possibly Flatpak.
 

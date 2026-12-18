@@ -14,3 +14,4 @@ pub mod import;
 pub mod model_info;
 pub mod ollama;
 pub mod system;
+pub mod tune;

@@ -111,6 +111,20 @@ pub struct LocalModel {
     pub details: ModelDetails,
 }
 
+/// A model to create from blobs already on the server (`POST /api/create`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CreateRequest {
+    pub model: String,
+    /// File name and `sha256:<hex>` digest of each GGUF. Split models must
+    /// keep their shard names (`-00001-of-00003.gguf`).
+    pub files: Vec<(String, String)>,
+    /// LoRA adapters, named and addressed the same way.
+    pub adapters: Vec<(String, String)>,
+    /// Modelfile parameters; `stop` is an array.
+    pub parameters: serde_json::Map<String, serde_json::Value>,
+    pub system: Option<String>,
+}
+
 /// What `POST /api/show` says about an installed model.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default)]
@@ -119,6 +133,14 @@ pub struct ModelShow {
     pub model_info: serde_json::Map<String, serde_json::Value>,
     /// The Modelfile's PARAMETER lines, one `name value` pair per line.
     pub parameters: String,
+    /// An equivalent Modelfile; its FROM and ADAPTER lines name the blobs.
+    pub modelfile: String,
+    pub system: String,
+    pub template: String,
+    /// Where the prompt format comes from, e.g. `gguf_chat_template` or
+    /// `renderer_parser` (Ollama's built-in handling for the architecture).
+    pub template_source: String,
+    pub capabilities: Vec<String>,
     pub details: ModelDetails,
 }
 
@@ -295,19 +317,31 @@ impl Client {
     /// Creates a model from uploaded blobs (`POST /api/create`), calling
     /// `on_status` for each progress message the server streams back.
     ///
-    /// `files` maps each original file name to its digest; split models
-    /// must keep their shard file names.
+    /// Every blob the request names must already be on the server.
     pub async fn create(
         &self,
-        model: &str,
-        files: &[(String, String)],
+        request: &CreateRequest,
         mut on_status: impl FnMut(&str),
     ) -> Result<(), OllamaError> {
-        let files: serde_json::Map<String, serde_json::Value> = files
-            .iter()
-            .map(|(name, digest)| (name.clone(), digest.clone().into()))
-            .collect();
-        let body = serde_json::json!({ "model": model, "files": files, "stream": true });
+        let pairs = |list: &[(String, String)]| -> serde_json::Map<String, serde_json::Value> {
+            list.iter()
+                .map(|(name, digest)| (name.clone(), digest.clone().into()))
+                .collect()
+        };
+        let mut body = serde_json::json!({
+            "model": request.model,
+            "files": pairs(&request.files),
+            "stream": true,
+        });
+        if !request.adapters.is_empty() {
+            body["adapters"] = pairs(&request.adapters).into();
+        }
+        if !request.parameters.is_empty() {
+            body["parameters"] = request.parameters.clone().into();
+        }
+        if let Some(system) = &request.system {
+            body["system"] = system.clone().into();
+        }
         let mut response = self
             .http
             .post(self.endpoint("api/create"))
