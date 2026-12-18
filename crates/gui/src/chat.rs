@@ -13,8 +13,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use armillary_core::chat::{
-    self, Answer, ChatSettings, Conversation, ConversationStore, JsonStore, Message, Role,
-    markdown_with_line_breaks,
+    self, Answer, ChatSettings, Conversation, ConversationStore, JsonStore, Message, ProblemKind,
+    Role, markdown_with_line_breaks,
 };
 use armillary_core::ollama::{self, ChatDone, Client, OllamaError};
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
@@ -510,6 +510,8 @@ impl Worker {
         if !self.set_busy(true) {
             return false;
         }
+        // A new attempt replaces whatever went wrong last time.
+        self.clear_error(None);
         // A model that isn't loaded takes seconds to load before the first
         // token; say so instead of showing a silent wait.
         let loading = !client
@@ -613,6 +615,8 @@ impl Worker {
                     let names = json!(list.iter().map(|m| &m.name).collect::<Vec<_>>()).to_string();
                     self.queue(move |mut c| c.as_mut().set_models(QString::from(&names)));
                     self.thinks.clear();
+                    // The server answers now, so an earlier "no server" is stale.
+                    self.clear_error(Some(ProblemKind::NoServer));
                 }
                 Err(e) => {
                     self.fail_with(&e);
@@ -773,6 +777,19 @@ impl Worker {
         let at = chat::now_ms();
         let text = json!({ "message": message, "hint": hint, "kind": kind, "at": at }).to_string();
         self.queue(move |mut c| c.as_mut().set_error(QString::from(&text)))
+    }
+
+    /// Takes down the shown error: any error, or only one of `kind`.
+    fn clear_error(&self, kind: Option<ProblemKind>) -> bool {
+        self.queue(move |mut c| {
+            let shown: Value = serde_json::from_str(&c.error().to_string()).unwrap_or_default();
+            let Some(shown_kind) = shown.get("kind").and_then(Value::as_str) else {
+                return;
+            };
+            if kind.is_none_or(|k| k.name() == shown_kind) {
+                c.as_mut().set_error(QString::from("{}"));
+            }
+        })
     }
 
     fn queue(&self, f: impl FnOnce(Pin<&mut qobject::Chat>) + Send + 'static) -> bool {

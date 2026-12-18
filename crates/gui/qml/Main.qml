@@ -78,6 +78,9 @@ Kirigami.ApplicationWindow {
         function onStateChanged() {
             if (root.quitting && !root.ownServer)
                 Qt.quit()
+            // A server just started answering: fetch its models for chat.
+            if (server.state === "running" || server.state === "external")
+                chat.refresh()
         }
     }
 
