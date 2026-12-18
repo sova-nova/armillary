@@ -62,8 +62,15 @@ Kirigami.ApplicationWindow {
 
     // Unsaved chats are lost on quit, so ask once before anything else.
     property bool unsavedConfirmed: false
+    // So is an import in progress.
+    property bool importConfirmed: false
 
     onClosing: close => {
+        if (importer.importing && !importConfirmed) {
+            close.accepted = false
+            importDialog.open()
+            return
+        }
         if (chat.unsavedCount > 0 && !unsavedConfirmed) {
             close.accepted = false
             unsavedDialog.open()
@@ -90,6 +97,36 @@ Kirigami.ApplicationWindow {
             if (server.state === "running" || server.state === "external") {
                 chat.refresh()
                 importer.refresh()
+            }
+        }
+    }
+
+    Kirigami.PromptDialog {
+        id: importDialog
+        title: "Quit and cancel the import?"
+        subtitle: "A model is being imported. Quitting stops it, and nothing is added to Ollama. If Ollama has already started creating the model, it finishes on its own."
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: "Quit"
+                icon.name: "application-exit"
+                onTriggered: {
+                    importDialog.close()
+                    importer.cancel()
+                    root.importConfirmed = true
+                    root.close()
+                }
+            }
+        ]
+    }
+
+    // A finished import adds a model: show it wherever models are listed.
+    Connections {
+        target: importer
+        function onProgressChanged() {
+            if (JSON.parse(importer.progress).state === "done") {
+                chat.refresh()
+                planner.reload()
             }
         }
     }
@@ -183,6 +220,13 @@ Kirigami.ApplicationWindow {
         importer.refresh()
     }
 
+    // From a finished import: a new chat with the imported model.
+    function chatWith(model) {
+        showChat()
+        chat.newChat()
+        chat.setModel(model)
+    }
+
     function showServer() {
         currentPage = "server"
         pageStack.clear()
@@ -211,8 +255,13 @@ Kirigami.ApplicationWindow {
                 onTriggered: root.showOverview()
             },
             Kirigami.Action {
-                text: "Import a model"
-                icon.name: "document-import"
+                readonly property var progress: JSON.parse(importer.progress)
+                // Shows how far an import has got, wherever you are.
+                text: !importer.importing ? "Import a model"
+                    : progress.total > 0 && ["hashing", "uploading"].includes(progress.stage)
+                        ? "Importing… " + Math.floor(progress.done * 100 / progress.total) + "%"
+                        : "Importing…"
+                icon.name: importer.importing ? "view-refresh" : "document-import"
                 checkable: true
                 checked: root.currentPage === "import"
                 onTriggered: root.showImporter()

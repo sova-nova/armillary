@@ -211,6 +211,14 @@ Kirigami.Page {
                     displayText: currentIndex < 0 ? "Choose a model" : currentText
                     onActivated: index => page.chat.setModel(page.models[index])
                 }
+                QQC2.Button {
+                    visible: page.models.length === 0
+                    text: "Import a model…"
+                    icon.name: "document-import"
+                    QQC2.ToolTip.text: "No models are installed yet. Import a .gguf file you've downloaded."
+                    QQC2.ToolTip.visible: hovered
+                    onClicked: applicationWindow().showImporter()
+                }
                 QQC2.ToolButton {
                     text: "Unload"
                     icon.name: "media-eject"
@@ -402,7 +410,9 @@ Kirigami.Page {
                         width: parent.width - Kirigami.Units.gridUnit * 4
                         visible: page.messages.length === 0 && !page.streaming
                         icon.name: "dialog-messages"
-                        text: page.conversation.model ? "Ask " + page.conversation.model + " something" : "Choose a model to start"
+                        text: page.conversation.model ? "Ask " + page.conversation.model + " something"
+                            : page.models.length === 0 && !page.serverDown ? "No models installed yet"
+                            : "Choose a model to start"
                         explanation: page.chat.saved
                             ? "This chat will be saved on this computer only, in ~/.local/share/armillary."
                             : "This chat won't be saved: it stays in memory until you quit. Switch on Save to keep it."

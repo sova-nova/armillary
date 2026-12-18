@@ -20,6 +20,10 @@ Kirigami.ScrollablePage {
     readonly property bool reviewed: r.name !== undefined
     readonly property var model: r.model ?? {}
     readonly property bool serverDown: server.state === "stopped" || server.state === "exited"
+    readonly property var progress: JSON.parse(importer.progress)
+    readonly property bool importing: importer.importing
+    readonly property bool canImport: reviewed && !!r.canImport && !importer.busy && !importing
+        && (!r.nameTaken || !!r.replace)
 
     function gib(bytes) {
         return (bytes / 1073741824).toFixed(bytes < 1073741824 ? 2 : 1) + " GiB"
@@ -57,6 +61,7 @@ Kirigami.ScrollablePage {
     DropArea {
         parent: page
         anchors.fill: parent
+        enabled: !page.importing
         keys: ["text/uri-list"]
         onDropped: drop => {
             if (drop.hasUrls && drop.urls.length > 0) {
@@ -90,6 +95,89 @@ Kirigami.ScrollablePage {
             ]
         }
 
+        // ── The last import ──
+        Kirigami.InlineMessage {
+            Layout.fillWidth: true
+            visible: ["done", "error", "cancelled"].includes(page.progress.state)
+            type: page.progress.state === "done"
+                ? (page.progress.verification === "failed" ? Kirigami.MessageType.Warning : Kirigami.MessageType.Positive)
+                : page.progress.state === "cancelled" ? Kirigami.MessageType.Information
+                : Kirigami.MessageType.Error
+            text: {
+                const p = page.progress
+                if (p.state === "cancelled") return "Import cancelled. Nothing was added to Ollama."
+                if (p.state === "error") return "The import failed: " + p.message
+                if (p.state !== "done") return ""
+                const copied = p.copied > 0 ? " " + page.gib(p.copied) + " was copied." : " No disk space was used."
+                return p.verification === "loaded" ? "Imported " + p.name + ". It loads and runs." + copied
+                    : p.verification === "failed" ? "Imported " + p.name + ", but it doesn't load: " + p.message
+                    : "Imported " + p.name + "." + copied
+            }
+            actions: [
+                Kirigami.Action {
+                    text: "Chat with it"
+                    icon.name: "dialog-messages"
+                    visible: page.progress.state === "done" && page.progress.verification !== "failed"
+                    onTriggered: applicationWindow().chatWith(page.progress.name)
+                },
+                Kirigami.Action {
+                    text: "Tune it"
+                    icon.name: "configure"
+                    visible: page.progress.state === "done"
+                    onTriggered: applicationWindow().showTuner(page.progress.name)
+                }
+            ]
+        }
+
+        // ── Importing: at the top, where it's seen ──
+        ColumnLayout {
+            Layout.fillWidth: true
+            visible: page.importing
+            spacing: Kirigami.Units.smallSpacing
+
+            RowLayout {
+                Layout.fillWidth: true
+                Kirigami.Heading {
+                    level: 3
+                    Layout.fillWidth: true
+                    text: "Importing " + (page.progress.name ?? page.r.name ?? "") + "…"
+                }
+                QQC2.Button {
+                    text: "Cancel"
+                    icon.name: "dialog-cancel"
+                    enabled: page.progress.cancellable !== false
+                    QQC2.ToolTip.text: enabled ? "Stop; nothing is added to Ollama"
+                        : "Ollama is creating the model now, which can't be stopped halfway"
+                    QQC2.ToolTip.visible: hovered
+                    onClicked: page.importer.cancel()
+                }
+            }
+            QQC2.ProgressBar {
+                Layout.fillWidth: true
+                from: 0
+                to: 1
+                indeterminate: !(page.progress.total > 0) || ["creating", "verifying"].includes(page.progress.stage)
+                value: page.progress.total > 0 ? page.progress.done / page.progress.total : 0
+            }
+            QQC2.Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: {
+                    const p = page.progress
+                    const pct = p.total > 0 ? " " + Math.floor(p.done * 100 / p.total) + "%" : ""
+                    switch (p.stage) {
+                    case "hashing": return "Checking " + p.file + " (a checksum, so Ollama can tell files apart)…" + pct
+                    case "placed": return p.file + " is in the store."
+                    case "uploading": return "Copying " + p.file + " to the server…" + pct
+                    case "uploaded": return p.file + " is copied."
+                    case "creating": return "Ollama is creating the model: " + p.file
+                    case "verifying": return "Loading it once to check it runs…"
+                    default: return "Starting…"
+                    }
+                }
+            }
+        }
+
         // ── Nothing chosen yet ──
         Kirigami.PlaceholderMessage {
             Layout.fillWidth: true
@@ -109,6 +197,7 @@ Kirigami.ScrollablePage {
         RowLayout {
             Layout.fillWidth: true
             visible: page.chosen
+            enabled: !page.importing
             Kirigami.Icon {
                 source: "application-octet-stream"
                 Layout.preferredWidth: Kirigami.Units.iconSizes.medium
@@ -175,6 +264,7 @@ Kirigami.ScrollablePage {
         Kirigami.FormLayout {
             Layout.fillWidth: true
             visible: page.reviewed
+            enabled: !page.importing
 
             Kirigami.Separator {
                 Kirigami.FormData.isSection: true
@@ -357,6 +447,7 @@ Kirigami.ScrollablePage {
         ColumnLayout {
             Layout.fillWidth: true
             visible: page.reviewed && advanced.checked
+            enabled: !page.importing
             spacing: Kirigami.Units.smallSpacing
 
             QQC2.CheckBox {
@@ -387,6 +478,47 @@ Kirigami.ScrollablePage {
                 text: page.r.modelfile ?? ""
             }
         }
+
+        // ── Import ──
+        Kirigami.Separator {
+            Layout.fillWidth: true
+            visible: page.reviewed || page.importing
+        }
+        RowLayout {
+            Layout.fillWidth: true
+            visible: page.reviewed && !page.importing
+            QQC2.CheckBox {
+                id: verify
+                checked: true
+                text: "Load it once afterwards to check it runs"
+            }
+            Item { Layout.fillWidth: true }
+            QQC2.Button {
+                text: (page.r.warnings ?? []).length > 0 ? "Import anyway" : "Import"
+                icon.name: "document-import"
+                highlighted: true
+                enabled: page.canImport
+                QQC2.ToolTip.text: !page.r.canImport ? "Fix what's marked above first"
+                    : page.r.nameTaken && !page.r.replace ? "Choose another name, or tick Replace"
+                    : (page.r.warnings ?? []).length > 0 ? "Import despite the warnings above"
+                    : "Import into Ollama"
+                QQC2.ToolTip.visible: hovered
+                onClicked: {
+                    if (page.r.nameTaken)
+                        confirmReplace.open()
+                    else
+                        page.importer.startImport(verify.checked)
+                }
+            }
+        }
+    }
+
+    Kirigami.PromptDialog {
+        id: confirmReplace
+        title: "Replace " + (page.r.name ?? "") + "?"
+        subtitle: "The model with this name is replaced by the one in this file. Chats that used it will use the new one."
+        standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
+        onAccepted: page.importer.startImport(verify.checked)
     }
 
     component Hint: QQC2.Label {

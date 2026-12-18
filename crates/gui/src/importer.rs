@@ -1,4 +1,4 @@
-//! The "Import a model" page: reviews a GGUF file before it is imported.
+//! The "Import a model" page: reviews a GGUF file, then imports it.
 //!
 //! QML sets the inputs (the file, a name, a projector and the options);
 //! every change asks the worker to plan the import again with
@@ -6,13 +6,21 @@
 //! request, so typing a name doesn't queue up a backlog of plans. The
 //! review also estimates whether the model will fit, from the file's own
 //! metadata.
+//!
+//! Importing runs on the same worker, so it carries on while the page is
+//! closed. Cancelling drops the import, which `import::execute` allows
+//! until Ollama starts creating the model.
 
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use armillary_core::arch_support::ArchSupport;
 use armillary_core::estimate::{self, CacheType};
-use armillary_core::import::{self, ImportOptions, ImportPlan, Method, plan::normalize_name};
+use armillary_core::import::{
+    self, Done, Event, ImportOptions, ImportPlan, Method, Verification, plan::normalize_name,
+};
 use armillary_core::model_info::format_parameter_count;
 use armillary_core::ollama::{self, Client};
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
@@ -38,6 +46,13 @@ pub mod qobject {
         #[qproperty(QString, review)]
         /// A review is being worked out.
         #[qproperty(bool, busy)]
+        /// The import: `{}` before one starts, then
+        /// `{state: "importing", stage, file, done, total, cancellable,
+        /// name}`, and finally `{state: "done", name, verification,
+        /// message, copied}`, `{state: "error", message}` or
+        /// `{state: "cancelled"}`.
+        #[qproperty(QString, progress)]
+        #[qproperty(bool, importing)]
         /// The server's KV cache type and parallel count, for the memory
         /// estimate. Set by QML.
         #[qproperty(QString, cache)]
@@ -64,6 +79,12 @@ pub mod qobject {
         /// Reviews again, for when the server or its models changed.
         #[qinvokable]
         fn refresh(self: Pin<&mut Self>);
+        /// Imports the reviewed file. `verify` loads it once afterwards.
+        #[qinvokable]
+        fn start_import(self: Pin<&mut Self>, verify: bool);
+        /// Stops the import, if it hasn't reached the create step.
+        #[qinvokable]
+        fn cancel(self: Pin<&mut Self>);
     }
 
     impl cxx_qt::Threading for Importer {}
@@ -73,10 +94,12 @@ pub mod qobject {
 pub struct ImporterRust {
     review: QString,
     busy: bool,
+    progress: QString,
+    importing: bool,
     cache: QString,
     parallel: i32,
     inputs: Inputs,
-    requests: Option<UnboundedSender<Inputs>>,
+    commands: Option<UnboundedSender<Command>>,
 }
 
 impl Default for ImporterRust {
@@ -84,12 +107,20 @@ impl Default for ImporterRust {
         ImporterRust {
             review: QString::from("{}"),
             busy: false,
+            progress: QString::from("{}"),
+            importing: false,
             cache: QString::from("f16"),
             parallel: 1,
             inputs: Inputs::default(),
-            requests: None,
+            commands: None,
         }
     }
+}
+
+enum Command {
+    Review(Inputs),
+    Import { inputs: Inputs, verify: bool },
+    Cancel,
 }
 
 /// Everything the review depends on.
@@ -112,6 +143,11 @@ fn non_empty(text: &QString) -> Option<String> {
 
 impl qobject::Importer {
     pub fn choose(mut self: Pin<&mut Self>, path: &QString) {
+        if *self.importing() {
+            return;
+        }
+        // A new file closes the last import's result.
+        self.as_mut().set_progress(QString::from("{}"));
         let path = non_empty(path).map(PathBuf::from);
         let inputs = &mut self.as_mut().rust_mut().get_mut().inputs;
         *inputs = Inputs {
@@ -140,16 +176,37 @@ impl qobject::Importer {
     pub fn refresh(self: Pin<&mut Self>) {
         self.request();
     }
+    pub fn start_import(mut self: Pin<&mut Self>, verify: bool) {
+        if *self.importing() || self.rust().inputs.path.is_none() {
+            return;
+        }
+        let inputs = self.as_ref().current_inputs();
+        if let Some(commands) = &self.rust().commands
+            && commands.send(Command::Import { inputs, verify }).is_ok()
+        {
+            self.as_mut().set_importing(true);
+        }
+    }
+    pub fn cancel(self: Pin<&mut Self>) {
+        if let Some(commands) = &self.rust().commands {
+            let _ = commands.send(Command::Cancel);
+        }
+    }
 
-    fn request(mut self: Pin<&mut Self>) {
+    fn current_inputs(self: Pin<&Self>) -> Inputs {
         let mut inputs = self.rust().inputs.clone();
         inputs.cache = CacheType::parse(&self.cache().to_string());
         inputs.parallel = u64::try_from(*self.parallel()).unwrap_or(1).max(1);
+        inputs
+    }
+
+    fn request(mut self: Pin<&mut Self>) {
+        let inputs = self.as_ref().current_inputs();
         if inputs.path.is_none() {
             self.as_mut().set_review(QString::from("{}"));
         }
-        if let Some(requests) = &self.rust().requests
-            && requests.send(inputs).is_ok()
+        if let Some(commands) = &self.rust().commands
+            && commands.send(Command::Review(inputs)).is_ok()
         {
             self.as_mut().set_busy(true);
         }
@@ -159,7 +216,7 @@ impl qobject::Importer {
 impl cxx_qt::Initialize for qobject::Importer {
     fn initialize(mut self: Pin<&mut Self>) {
         let (sender, receiver) = mpsc::unbounded_channel();
-        self.as_mut().rust_mut().get_mut().requests = Some(sender);
+        self.as_mut().rust_mut().get_mut().commands = Some(sender);
         // A different cache type or parallel count changes the estimate.
         self.as_mut().on_cache_changed(|i| i.request()).release();
         self.as_mut().on_parallel_changed(|i| i.request()).release();
@@ -168,7 +225,7 @@ impl cxx_qt::Initialize for qobject::Importer {
     }
 }
 
-fn worker(qt_thread: CxxQtThread<qobject::Importer>, mut requests: UnboundedReceiver<Inputs>) {
+fn worker(qt_thread: CxxQtThread<qobject::Importer>, mut commands: UnboundedReceiver<Command>) {
     let publish = |review: String, busy: bool| {
         qt_thread
             .queue(move |mut importer| {
@@ -195,23 +252,201 @@ fn worker(qt_thread: CxxQtThread<qobject::Importer>, mut requests: UnboundedRece
     };
 
     runtime.block_on(async {
-        while let Some(mut inputs) = requests.recv().await {
-            // Only the newest inputs matter.
-            while let Ok(newer) = requests.try_recv() {
-                inputs = newer;
-            }
-            let review = match &inputs.path {
-                None => "{}".to_owned(),
-                Some(path) => review(&client, path, &inputs).await.to_string(),
+        // A review asked for while importing waits until it is done.
+        let mut pending: Option<Inputs> = None;
+        loop {
+            let command = match pending.take() {
+                Some(inputs) => Command::Review(inputs),
+                None => match commands.recv().await {
+                    Some(command) => command,
+                    None => return, // The QML object is gone.
+                },
             };
-            let more_waiting = !requests.is_empty();
-            // Inputs cleared meanwhile already emptied the page; don't
-            // bring back a review of the old file.
-            if !more_waiting && !publish(review, false) {
-                return; // The QML object is gone.
+            match command {
+                Command::Review(mut inputs) => {
+                    // Only the newest inputs matter, but an import or a
+                    // cancel in between still counts.
+                    let mut next = None;
+                    while let Ok(newer) = commands.try_recv() {
+                        match newer {
+                            Command::Review(newer) => inputs = newer,
+                            other => {
+                                next = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    let review = match &inputs.path {
+                        None => "{}".to_owned(),
+                        Some(path) => review(&client, path, &inputs).await.to_string(),
+                    };
+                    let more_waiting = !commands.is_empty() || next.is_some();
+                    // Inputs cleared meanwhile already emptied the page;
+                    // don't bring back a review of the old file.
+                    if !more_waiting && !publish(review, false) {
+                        return;
+                    }
+                    // A cancel that arrived here has nothing to stop.
+                    if let Some(Command::Import { inputs, verify }) = next
+                        && !run_import(
+                            &qt_thread,
+                            &client,
+                            &inputs,
+                            verify,
+                            &mut commands,
+                            &mut pending,
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                }
+                Command::Import { inputs, verify } => {
+                    if !run_import(
+                        &qt_thread,
+                        &client,
+                        &inputs,
+                        verify,
+                        &mut commands,
+                        &mut pending,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                }
+                // Nothing to cancel.
+                Command::Cancel => {}
             }
         }
     });
+}
+
+/// Imports what `inputs` describe, reporting progress, until it is done,
+/// fails or is cancelled. Reviews asked for meanwhile end up in `pending`.
+/// Returns false once the QML object is gone.
+async fn run_import(
+    qt_thread: &CxxQtThread<qobject::Importer>,
+    client: &Client,
+    inputs: &Inputs,
+    verify: bool,
+    commands: &mut UnboundedReceiver<Command>,
+    pending: &mut Option<Inputs>,
+) -> bool {
+    let finish = |progress: Value| {
+        // Once imported, the page starts over for the next file, keeping
+        // the result on show.
+        let reset = progress["state"] == "done";
+        let text = progress.to_string();
+        qt_thread
+            .queue(move |mut importer| {
+                if reset {
+                    let hardlinks = importer.rust().inputs.hardlinks;
+                    importer.as_mut().rust_mut().get_mut().inputs = Inputs {
+                        hardlinks,
+                        ..Inputs::default()
+                    };
+                    importer.as_mut().set_review(QString::from("{}"));
+                }
+                importer.as_mut().set_progress(QString::from(&text));
+                importer.as_mut().set_importing(false);
+            })
+            .is_ok()
+    };
+    let Some(path) = &inputs.path else {
+        return finish(json!({}));
+    };
+    let options = ImportOptions {
+        name: inputs.name.clone(),
+        mmproj: inputs.projector.clone(),
+        allow_hardlink: inputs.hardlinks,
+        force: inputs.replace,
+        verify,
+    };
+    // Plan again: the server or the files may have changed since the
+    // review. Warnings were already shown and accepted; blockers stop it.
+    let plan = match import::plan(path, &options, client).await {
+        Ok(plan) => plan,
+        Err(e) => return finish(json!({ "state": "error", "message": e })),
+    };
+    if let Some(blocker) = plan.blockers.first() {
+        return finish(json!({ "state": "error", "message": blocker }));
+    }
+
+    // Progress goes straight to the page; past the create step the
+    // import can't be cancelled.
+    let creating = Arc::new(AtomicBool::new(false));
+    let report = {
+        let qt_thread = qt_thread.clone();
+        let creating = creating.clone();
+        let name = plan.name.clone();
+        move |event: Event| {
+            let (stage, file, done, total) = match event {
+                Event::Hashing { file, done, total } => ("hashing", file, done, total),
+                Event::Placed { file, how } => {
+                    let stage = match how {
+                        Done::Uploaded => "uploaded",
+                        _ => "placed",
+                    };
+                    (stage, file, 1, 1)
+                }
+                Event::Uploading { file, done, total } => ("uploading", file, done, total),
+                Event::Creating(status) => {
+                    creating.store(true, Ordering::Relaxed);
+                    ("creating", status, 0, 0)
+                }
+                Event::Verifying => ("verifying", String::new(), 0, 0),
+            };
+            let progress = json!({
+                "state": "importing",
+                "name": name,
+                "stage": stage,
+                "file": file,
+                "done": done,
+                "total": total,
+                "cancellable": !creating.load(Ordering::Relaxed),
+            })
+            .to_string();
+            let _ = qt_thread.queue(move |mut importer| {
+                importer.as_mut().set_progress(QString::from(&progress));
+            });
+        }
+    };
+    let run = import::execute(&plan, &options, client, &report);
+    tokio::pin!(run);
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut run => break Some(outcome),
+            command = commands.recv() => match command {
+                Some(Command::Cancel) if !creating.load(Ordering::Relaxed) => break None,
+                Some(Command::Review(inputs)) => *pending = Some(inputs),
+                Some(_) => {}
+                None => return false,
+            },
+        }
+    };
+    let progress = match outcome {
+        // Dropping the import cancels it.
+        None => json!({ "state": "cancelled" }),
+        Some(Err(e)) => json!({ "state": "error", "message": e }),
+        Some(Ok(outcome)) => {
+            // The page starts over, so a review of this file is stale.
+            *pending = None;
+            let (verification, message) = match outcome.verification {
+                Verification::Loaded => ("loaded", None),
+                Verification::Skipped => ("skipped", None),
+                Verification::Failed(why) => ("failed", Some(why)),
+            };
+            json!({
+                "state": "done",
+                "name": plan.name,
+                "verification": verification,
+                "message": message,
+                "copied": outcome.copied_bytes,
+            })
+        }
+    };
+    finish(progress)
 }
 
 /// Plans the import of `path`, and estimates its memory.
