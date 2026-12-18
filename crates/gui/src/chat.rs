@@ -64,6 +64,8 @@ pub mod qobject {
         #[qproperty(bool, save_by_default)]
         /// Chats with messages that exist only in memory, lost on quit.
         #[qproperty(i32, unsaved_count)]
+        /// Whether the open conversation's model is in memory now.
+        #[qproperty(bool, model_loaded)]
         type Chat = super::ChatRust;
 
         /// Re-reads installed models and saved conversations.
@@ -100,6 +102,14 @@ pub mod qobject {
         /// The app-wide default for new chats, kept in chat.toml.
         #[qinvokable]
         fn set_default_saving(self: Pin<&mut Self>, saved: bool);
+        /// Frees the model's memory, for every app using it. Stops an
+        /// answer being written first.
+        #[qinvokable]
+        fn unload(self: Pin<&mut Self>);
+        /// Asks Ollama whether the model is still loaded; QML calls this
+        /// every few seconds, since keep-alive can unload it at any time.
+        #[qinvokable]
+        fn check_loaded(self: Pin<&mut Self>);
     }
 
     impl cxx_qt::Threading for Chat {}
@@ -119,6 +129,7 @@ pub struct ChatRust {
     saved: bool,
     save_by_default: bool,
     unsaved_count: i32,
+    model_loaded: bool,
     commands: Option<UnboundedSender<Command>>,
 }
 
@@ -137,6 +148,7 @@ impl Default for ChatRust {
             saved: true,
             save_by_default: true,
             unsaved_count: 0,
+            model_loaded: false,
             commands: None,
         }
     }
@@ -157,6 +169,8 @@ enum Command {
     ServerContext(Option<u64>),
     SetSaved(bool),
     SetDefaultSaving(bool),
+    Unload,
+    CheckLoaded,
 }
 
 impl qobject::Chat {
@@ -183,6 +197,12 @@ impl qobject::Chat {
     }
     pub fn stop(self: Pin<&mut Self>) {
         self.command(Command::Stop);
+    }
+    pub fn unload(self: Pin<&mut Self>) {
+        self.command(Command::Unload);
+    }
+    pub fn check_loaded(self: Pin<&mut Self>) {
+        self.command(Command::CheckLoaded);
     }
     pub fn regenerate(self: Pin<&mut Self>) {
         self.command(Command::Regenerate);
@@ -244,7 +264,10 @@ impl cxx_qt::Initialize for qobject::Chat {
 /// How an answer ended.
 enum Ending {
     Done(ChatDone),
-    Stopped,
+    /// The user stopped the answer; `unload` also frees the model.
+    Stopped {
+        unload: bool,
+    },
     Failed(OllamaError),
     /// The page is gone; stop everything.
     Closed,
@@ -365,6 +388,15 @@ impl Worker {
             }
             // Only meaningful while an answer streams; see `stream`.
             Command::Stop => true,
+            Command::Unload => {
+                let (Some(client), Some(model)) =
+                    (self.client.clone(), self.conversation.model.clone())
+                else {
+                    return true;
+                };
+                self.unload_model(&client, &model).await
+            }
+            Command::CheckLoaded => self.check_loaded().await,
             Command::Regenerate => {
                 let messages = &mut self.conversation.messages;
                 if messages.last().is_some_and(|m| m.role == Role::Assistant) {
@@ -529,8 +561,11 @@ impl Worker {
                 self.conversation.push(answer.finish(Some(&done)));
                 true
             }
-            Ending::Stopped => {
+            Ending::Stopped { unload } => {
                 self.conversation.push(answer.finish(None));
+                if unload {
+                    self.unload_model(&client, &model).await;
+                }
                 true
             }
             Ending::Failed(e) => {
@@ -572,7 +607,8 @@ impl Worker {
                     command = commands.recv() => match command {
                         // Dropping the request closes the connection, and
                         // Ollama stops generating.
-                        Some(Command::Stop) => break Ending::Stopped,
+                        Some(Command::Stop) => break Ending::Stopped { unload: false },
+                        Some(Command::Unload) => break Ending::Stopped { unload: true },
                         None => break Ending::Closed,
                         // Everything else waits until the answer is done; the
                         // page doesn't offer it meanwhile.
@@ -740,6 +776,32 @@ impl Worker {
                 c.as_mut().set_save_by_default(by_default);
             }
         }) && self.publish_meter().await
+            && self.check_loaded().await
+    }
+
+    /// Frees the model's memory and shows the result.
+    async fn unload_model(&self, client: &Client, model: &str) -> bool {
+        if let Err(e) = client.unload(model).await {
+            self.fail_with(&e);
+        }
+        self.check_loaded().await
+    }
+
+    /// Whether the open conversation's model is in memory, for the
+    /// Unload button. A failed check counts as not loaded.
+    async fn check_loaded(&self) -> bool {
+        let loaded = match (&self.client, &self.conversation.model) {
+            (Some(client), Some(model)) => client
+                .running_models()
+                .await
+                .is_ok_and(|running| running.iter().any(|m| &m.name == model)),
+            _ => false,
+        };
+        self.queue(move |mut c| {
+            if *c.model_loaded() != loaded {
+                c.as_mut().set_model_loaded(loaded);
+            }
+        })
     }
 
     /// How full the context is, and which messages fell out of it.

@@ -207,6 +207,17 @@ Kirigami.Page {
                     displayText: currentIndex < 0 ? "Choose a model" : currentText
                     onActivated: index => page.chat.setModel(page.models[index])
                 }
+                QQC2.ToolButton {
+                    text: "Unload"
+                    icon.name: "media-eject"
+                    // While an answer streams, Unload stops it first.
+                    enabled: page.chat.modelLoaded || page.streaming
+                    QQC2.ToolTip.text: enabled
+                        ? "Free this model's memory. Other apps using it will load it again when they need it."
+                        : "Not loaded"
+                    QQC2.ToolTip.visible: hovered
+                    onClicked: page.chat.unload()
+                }
                 QQC2.Switch {
                     id: saveSwitch
                     text: "Save"
@@ -626,6 +637,14 @@ Kirigami.Page {
         function onLogAppended() {
             page.logExplanation = page.server.recentExplanation()
         }
+    }
+
+    // Keep-alive can unload the model at any time; keep Unload honest.
+    Timer {
+        interval: 5000
+        repeat: true
+        running: true
+        onTriggered: page.chat.checkLoaded()
     }
 
     TextEdit {
