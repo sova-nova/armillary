@@ -50,6 +50,7 @@ ColumnLayout {
     }
     QQC2.Label {
         Layout.fillWidth: true
+        Layout.preferredWidth: 0
         visible: panel.ready && panel.compact
         wrapMode: Text.Wrap
         color: panel.r.fit === "gpu" ? Kirigami.Theme.positiveTextColor

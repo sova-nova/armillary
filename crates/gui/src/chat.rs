@@ -92,6 +92,10 @@ pub mod qobject {
         fn set_model(self: Pin<&mut Self>, model: &QString);
         #[qinvokable]
         fn set_think(self: Pin<&mut Self>, think: bool);
+        /// Gives the open chat its own context, in tokens; 0 goes back to
+        /// the model's default. Takes effect on the next message.
+        #[qinvokable]
+        fn set_context(self: Pin<&mut Self>, tokens: i32);
         #[qinvokable]
         fn rename(self: Pin<&mut Self>, id: &QString, title: &QString);
         #[qinvokable]
@@ -165,6 +169,7 @@ enum Command {
     EditLast(String),
     SetModel(String),
     SetThink(bool),
+    SetContext(Option<u64>),
     Rename(String, String),
     Remove(String),
     ServerContext(Option<u64>),
@@ -219,6 +224,10 @@ impl qobject::Chat {
     }
     pub fn set_think(self: Pin<&mut Self>, think: bool) {
         self.command(Command::SetThink(think));
+    }
+    pub fn set_context(self: Pin<&mut Self>, tokens: i32) {
+        let context = u64::try_from(tokens).ok().filter(|&n| n > 0);
+        self.command(Command::SetContext(context));
     }
     pub fn rename(self: Pin<&mut Self>, id: &QString, title: &QString) {
         self.command(Command::Rename(id.to_string(), title.to_string()));
@@ -448,6 +457,10 @@ impl Worker {
             }
             Command::SetThink(think) => {
                 self.conversation.think = think;
+                self.save_if_started() && self.publish_conversation().await
+            }
+            Command::SetContext(context) => {
+                self.conversation.context = context;
                 self.save_if_started() && self.publish_conversation().await
             }
             Command::Rename(id, title) => {

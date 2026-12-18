@@ -137,11 +137,14 @@ Kirigami.ApplicationWindow {
         pageStack.push(overviewPage)
     }
 
-    function showTuner(model, context) {
+    // `returnToChat`: opened from the chat's context popover, so a saved
+    // variant goes straight back to the chat (see variantSaved).
+    function showTuner(model, context, returnToChat) {
         currentPage = "tune"
         syncPlannerToServer()
         pageStack.clear()
-        pageStack.push(tunePage, { tuner: tuner, planner: planner, pendingContext: context ?? 0 })
+        pageStack.push(tunePage, { tuner: tuner, planner: planner, pendingContext: context ?? 0,
+                                   returnToChat: returnToChat ?? false })
         if (model)
             tuner.model = model
         planner.reload()
@@ -149,9 +152,18 @@ Kirigami.ApplicationWindow {
 
     function showChat() {
         currentPage = "chat"
+        syncPlannerToServer()
         pageStack.clear()
-        pageStack.push(chatPage, { chat: chat, server: server })
+        pageStack.push(chatPage, { chat: chat, server: server, planner: planner })
         chat.refresh()
+    }
+
+    // A variant saved from the chat's context popover now carries the
+    // context, so the chat moves to it and drops its own.
+    function variantSaved(name) {
+        showChat()
+        chat.setModel(name)
+        chat.setContext(0)
     }
 
     function showServer() {

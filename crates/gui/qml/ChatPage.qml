@@ -11,6 +11,8 @@ Kirigami.Page {
 
     required property Chat chat
     required property ServerControl server
+    /// Estimates memory for the context popover.
+    required property Planner planner
     readonly property var conversation: JSON.parse(chat.conversation)
     readonly property var messages: conversation.messages ?? []
     readonly property var conversations: JSON.parse(chat.conversations)
@@ -249,28 +251,32 @@ Kirigami.Page {
                     QQC2.ToolTip.text: "Let the model reason before it answers. Off is faster."
                     QQC2.ToolTip.visible: hovered
                 }
-                // ── Context meter ──
-                ColumnLayout {
+                // ── Context meter: click to change this chat's context ──
+                QQC2.ToolButton {
                     id: meterBox
                     visible: page.meter.limit !== undefined
-                    spacing: 0
+                    enabled: !page.chat.busy
                     readonly property real share: page.meter.used ? page.meter.used / page.meter.limit : 0
                     readonly property bool high: share >= 0.8
+                    onClicked: contextPopup.openFor()
 
-                    QQC2.Label {
-                        Layout.alignment: Qt.AlignRight
-                        font: Kirigami.Theme.smallFont
-                        color: meterBox.high ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.textColor
-                        text: (page.meter.used ? page.tokens(page.meter.used) : "—") + " / " + page.tokens(page.meter.limit ?? 0) + " tokens"
+                    contentItem: ColumnLayout {
+                        spacing: 0
+                        QQC2.Label {
+                            Layout.alignment: Qt.AlignRight
+                            font: Kirigami.Theme.smallFont
+                            color: meterBox.high ? Kirigami.Theme.neutralTextColor : Kirigami.Theme.textColor
+                            text: (page.meter.used ? page.tokens(page.meter.used) : "—") + " / " + page.tokens(page.meter.limit ?? 0) + " tokens"
+                                + (page.meter.chatContext ? " ✎" : "")
+                        }
+                        QQC2.ProgressBar {
+                            Layout.preferredWidth: Kirigami.Units.gridUnit * 7
+                            from: 0
+                            to: 1
+                            value: Math.min(1, meterBox.share)
+                        }
                     }
-                    QQC2.ProgressBar {
-                        Layout.preferredWidth: Kirigami.Units.gridUnit * 7
-                        from: 0
-                        to: 1
-                        value: Math.min(1, meterBox.share)
-                    }
-                    HoverHandler { id: meterHover }
-                    QQC2.ToolTip.visible: meterHover.hovered
+                    QQC2.ToolTip.visible: hovered
                     QQC2.ToolTip.text: {
                         const source = {
                             chat: "this chat's own context",
@@ -280,16 +286,12 @@ Kirigami.Page {
                             default: "Ollama's default for your GPU"
                         }[page.meter.source] ?? ""
                         return "How much of the model's context this conversation fills, after the last answer. The limit is " + source + ". "
-                            + "When it is full, Ollama silently stops showing the model the oldest messages."
+                            + "When it is full, Ollama silently stops showing the model the oldest messages. Click to change it for this chat."
                     }
-                }
-                QQC2.ToolButton {
-                    visible: meterBox.visible && meterBox.high
-                    icon.name: "view-statistics"
-                    text: "Plan"
-                    QQC2.ToolTip.text: "See what a longer context would cost in memory"
-                    QQC2.ToolTip.visible: hovered
-                    onClicked: applicationWindow().showTuner(page.conversation.model, page.meter.limit * 2)
+
+                    ContextPopup {
+                        id: contextPopup
+                    }
                 }
             }
 
@@ -701,5 +703,146 @@ Kirigami.Page {
                 }
             }
         ]
+    }
+
+    // Changes the open chat's context: a slider, whether it fits, and
+    // a way to keep it as a variant of the model.
+    component ContextPopup: QQC2.Popup {
+        id: popup
+
+        readonly property string model: page.conversation.model ?? ""
+        readonly property int trained: page.meter.trained ?? 1048576
+        readonly property int modelDefault: page.meter.modelDefault ?? 4096
+        // What the slider shows; `useDefault` once reset to the default.
+        property int chosen: 4096
+        property bool useDefault: true
+        readonly property int effective: Math.min(chosen, trained)
+        readonly property bool changed: useDefault ? !!page.meter.chatContext
+            : chosen !== (page.meter.chatContext ?? 0)
+        readonly property var plan: JSON.parse(page.planner.result)
+        readonly property bool planned: plan.total !== undefined && page.planner.model === model
+        readonly property int minExp: 11
+        readonly property int maxExp: Math.max(minExp, Math.ceil(Math.log2(trained)))
+
+        function openFor() {
+            useDefault = !page.meter.chatContext
+            chosen = page.meter.chatContext ?? modelDefault
+            open()
+        }
+        function choose(n) {
+            chosen = Math.max(256, Math.min(Math.round(n), trained))
+            useDefault = false
+        }
+        onEffectiveChanged: if (opened) estimate()
+        onOpened: estimate()
+        function estimate() {
+            page.planner.model = model
+            page.planner.context = effective
+        }
+
+        parent: meterBox
+        x: parent.width - width
+        y: parent.height + Kirigami.Units.smallSpacing
+        width: Kirigami.Units.gridUnit * 24
+        padding: Kirigami.Units.largeSpacing
+        closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutsideParent
+
+        contentItem: ColumnLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            Kirigami.Heading {
+                level: 4
+                text: "Context for this chat"
+            }
+            QQC2.Label {
+                Layout.fillWidth: true
+                // Wrap at the popup's width, not the text's own.
+                Layout.preferredWidth: 0
+                wrapMode: Text.Wrap
+                font: Kirigami.Theme.smallFont
+                opacity: 0.8
+                text: "How much of the conversation the model can see. Only this chat changes, and the model reloads once on your next message."
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                QQC2.Slider {
+                    Layout.fillWidth: true
+                    from: popup.minExp
+                    to: popup.maxExp
+                    stepSize: 1
+                    snapMode: QQC2.Slider.SnapAlways
+                    value: Math.log2(Math.max(2048, popup.effective))
+                    onMoved: popup.choose(Math.pow(2, value))
+                }
+                QQC2.SpinBox {
+                    from: 256
+                    to: popup.trained
+                    stepSize: 1024
+                    editable: true
+                    value: popup.effective
+                    onValueModified: popup.choose(value)
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 0
+                    wrapMode: Text.Wrap
+                    font: Kirigami.Theme.smallFont
+                    text: popup.useDefault
+                        ? "Using the default for " + popup.model + ": " + page.tokens(popup.modelDefault) + " tokens."
+                        : "Default for " + popup.model + ": " + page.tokens(popup.modelDefault) + " tokens."
+                }
+                QQC2.ToolButton {
+                    visible: !popup.useDefault
+                    icon.name: "edit-undo"
+                    text: "Use default"
+                    onClicked: {
+                        popup.chosen = popup.modelDefault
+                        popup.useDefault = true
+                    }
+                }
+            }
+            QQC2.Label {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 0
+                visible: !popup.useDefault && popup.chosen > popup.trained
+                wrapMode: Text.Wrap
+                font: Kirigami.Theme.smallFont
+                color: Kirigami.Theme.neutralTextColor
+                text: "This chat asked for " + page.tokens(popup.chosen) + " tokens, but " + popup.model
+                    + " takes at most " + page.tokens(popup.trained) + ", so it gets that."
+            }
+            MemoryPanel {
+                Layout.fillWidth: true
+                compact: true
+                r: popup.planned ? popup.plan : ({})
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                QQC2.Button {
+                    text: "Apply to this chat"
+                    icon.name: "dialog-ok-apply"
+                    enabled: popup.changed && !page.chat.busy
+                    onClicked: {
+                        page.chat.setContext(popup.useDefault ? 0 : popup.chosen)
+                        popup.close()
+                    }
+                }
+                Item { Layout.fillWidth: true }
+                QQC2.Button {
+                    flat: true
+                    text: "Save as variant…"
+                    icon.name: "document-save-as"
+                    QQC2.ToolTip.text: "Keep this context for every chat and app, as a variant of " + popup.model
+                    QQC2.ToolTip.visible: hovered
+                    onClicked: {
+                        popup.close()
+                        applicationWindow().showTuner(popup.model, popup.effective, true)
+                    }
+                }
+            }
+        }
     }
 }

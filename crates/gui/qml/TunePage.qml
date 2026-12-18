@@ -16,6 +16,8 @@ Kirigami.ScrollablePage {
     required property Planner planner
     /// A context to fill in once the model has loaded (from chat).
     property int pendingContext: 0
+    /// Opened from a chat: go back to it once the variant is saved.
+    property bool returnToChat: false
 
     readonly property var info: JSON.parse(tuner.info)
     readonly property var status: JSON.parse(tuner.status)
@@ -106,6 +108,13 @@ Kirigami.ScrollablePage {
     Connections {
         target: page.tuner
         function onInfoChanged() { page.resetEdits() }
+        function onStatusChanged() {
+            // A variant that failed its test load stays here, so the
+            // warning can be read.
+            const s = page.status
+            if (page.returnToChat && s.state === "done" && (!s.verified || s.verified.ok))
+                applicationWindow().variantSaved(s.name)
+        }
     }
     Component.onCompleted: if (ready) resetEdits()
 
@@ -369,6 +378,12 @@ Kirigami.ScrollablePage {
                 visible: !!page.preview.nameExists
                 text: nameField.text.trim() === page.tuner.model || nameField.text.trim() + ":latest" === page.tuner.model
                     ? "Replace the original model" : "Replace the existing model with this name"
+            }
+            QQC2.Label {
+                visible: page.returnToChat
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: "Once it's saved, your chat switches to this variant."
             }
             QQC2.CheckBox {
                 id: verify
