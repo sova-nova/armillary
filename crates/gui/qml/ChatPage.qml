@@ -41,6 +41,8 @@ Kirigami.Page {
     // The time of the error the user closed; a newer one shows again.
     property real dismissedError: 0
     readonly property bool serverDown: server.state === "stopped" || server.state === "exited"
+    // A server should answer; until then the server banner speaks.
+    readonly property bool serverUp: server.state === "running" || server.state === "external"
 
     function send() {
         const text = input.text
@@ -293,13 +295,14 @@ Kirigami.Page {
             Kirigami.InlineMessage {
                 Layout.fillWidth: true
                 Layout.margins: Kirigami.Units.smallSpacing
-                visible: page.serverDown
-                type: Kirigami.MessageType.Warning
-                text: "No Ollama server is running."
+                visible: page.serverDown || page.server.state === "starting"
+                type: page.serverDown ? Kirigami.MessageType.Warning : Kirigami.MessageType.Information
+                text: page.serverDown ? "No Ollama server is running." : "Starting the Ollama server…"
                 actions: [
                     Kirigami.Action {
                         text: "Start server"
                         icon.name: "media-playback-start"
+                        visible: page.serverDown
                         onTriggered: page.server.start()
                     }
                 ]
@@ -308,9 +311,9 @@ Kirigami.Page {
             Kirigami.InlineMessage {
                 Layout.fillWidth: true
                 Layout.margins: Kirigami.Units.smallSpacing
-                // The no-server banner above already covers that case.
+                // While no server should answer, the banner above covers it.
                 visible: !!page.error.message && page.error.at !== page.dismissedError
-                    && !(page.error.kind === "noServer" && page.serverDown)
+                    && !(page.error.kind === "noServer" && !page.serverUp)
                 type: Kirigami.MessageType.Error
                 text: [page.error.message ?? "",
                        page.logExplanation || (page.error.hint ?? "")].filter(t => t).join("\n")
