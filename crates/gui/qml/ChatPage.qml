@@ -273,6 +273,7 @@ Kirigami.Page {
                     QQC2.ToolTip.visible: meterHover.hovered
                     QQC2.ToolTip.text: {
                         const source = {
+                            chat: "this chat's own context",
                             loaded: "the context the model is loaded with",
                             modelfile: "the model's own num_ctx",
                             server: "the server's default context (OLLAMA_CONTEXT_LENGTH)",

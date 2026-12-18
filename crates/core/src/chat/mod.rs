@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ollama::{ChatMessage, ChatRequest, Client, OllamaError};
+use crate::ollama::{ChatMessage, ChatOptions, ChatRequest, Client, ModelShow, OllamaError};
 use crate::{estimate, hardware};
 
 pub use answer::Answer;
@@ -137,6 +137,10 @@ pub struct Conversation {
     /// the "thinking" capability.
     #[serde(default = "yes")]
     pub think: bool,
+    /// The context this chat asks for (`num_ctx`), when it has its own.
+    /// Kept as chosen; a model trained for less uses its maximum instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<u64>,
     pub messages: Vec<Message>,
 }
 
@@ -155,6 +159,7 @@ impl Conversation {
             updated_at: now,
             model,
             think: true,
+            context: None,
             messages: Vec::new(),
         }
     }
@@ -195,6 +200,7 @@ impl Conversation {
                 })
                 .collect(),
             think: can_think.then_some(self.think),
+            options: self.context.map(|n| ChatOptions { num_ctx: Some(n) }),
         }
     }
 
@@ -260,6 +266,8 @@ impl Conversation {
 /// Where a context limit came from, so the page can say why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LimitSource {
+    /// The conversation's own context.
+    Chat,
     /// The model is loaded with this context right now.
     Loaded,
     /// The model's own `num_ctx`.
@@ -273,6 +281,7 @@ pub enum LimitSource {
 impl LimitSource {
     pub fn name(self) -> &'static str {
         match self {
+            LimitSource::Chat => "chat",
             LimitSource::Loaded => "loaded",
             LimitSource::Modelfile => "modelfile",
             LimitSource::Server => "server",
@@ -281,42 +290,106 @@ impl LimitSource {
     }
 }
 
-/// How many tokens of context `model` gets: what it is loaded with if it
-/// is, otherwise what Ollama will give it when it loads. `server_context`
-/// is the server's `OLLAMA_CONTEXT_LENGTH`, when known.
-pub async fn context_limit(
-    client: &Client,
-    model: &str,
-    server_context: Option<u64>,
-) -> Result<(u64, LimitSource), OllamaError> {
-    let running = client.running_models().await?;
-    if let Some(loaded) = running
-        .iter()
-        .find(|m| m.name == model && m.context_length > 0)
-    {
-        return Ok((loaded.context_length, LimitSource::Loaded));
-    }
-    let show = client.show(model).await?;
-    let wanted = if let Some(ctx) = show.parameter("num_ctx").and_then(|v| v.parse().ok()) {
-        (ctx, LimitSource::Modelfile)
-    } else if let Some(ctx) = server_context.filter(|&c| c > 0) {
-        (ctx, LimitSource::Server)
+/// The context a conversation's next answer gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextLimit {
+    pub tokens: u64,
+    pub source: LimitSource,
+    /// The wanted context was more than the model was trained for, so
+    /// `tokens` is the model's maximum.
+    pub capped: bool,
+}
+
+/// What Ollama knows about a model's context, for [`pick_limit`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContextFacts {
+    /// What the model is loaded with now, if it is.
+    pub loaded: Option<u64>,
+    /// The model's own `num_ctx` parameter.
+    pub modelfile: Option<u64>,
+    /// The server's `OLLAMA_CONTEXT_LENGTH`.
+    pub server: Option<u64>,
+    /// Ollama's default for this machine's VRAM.
+    pub default: u64,
+    /// The model's trained context, from its GGUF metadata.
+    pub trained: Option<u64>,
+}
+
+/// Picks the context for the next answer in a conversation that asks for
+/// `chat` (its own context, if any).
+///
+/// Ollama reloads the model whenever a request's context differs from the
+/// loaded one, including a request with no context after one with, so
+/// what is loaded now says little about the next answer. Known settings
+/// come first: the chat's, the model's `num_ctx`, the server's. What is
+/// loaded only beats Ollama's VRAM-based default, which is a guess when
+/// the server's settings can't be read.
+pub fn pick_limit(chat: Option<u64>, facts: &ContextFacts) -> ContextLimit {
+    let (wanted, source) = if let Some(n) = chat {
+        (n, LimitSource::Chat)
+    } else if let Some(n) = facts.modelfile {
+        (n, LimitSource::Modelfile)
+    } else if let Some(n) = facts.server {
+        (n, LimitSource::Server)
+    } else if let Some(n) = facts.loaded {
+        // Already what Ollama settled on, cap included.
+        return ContextLimit {
+            tokens: n,
+            source: LimitSource::Loaded,
+            capped: false,
+        };
     } else {
-        let vram = hardware::gpus().await.first().map_or(0, |g| g.total);
-        (estimate::ollama_default_context(vram), LimitSource::Default)
+        (facts.default, LimitSource::Default)
     };
     // Ollama caps a request at what the model was trained for.
-    let trained = show
-        .model_info
+    match facts.trained {
+        Some(t) if t < wanted => ContextLimit {
+            tokens: t,
+            source,
+            capped: true,
+        },
+        _ => ContextLimit {
+            tokens: wanted,
+            source,
+            capped: false,
+        },
+    }
+}
+
+/// The context `model` was trained for, from its metadata.
+pub fn trained_context(show: &ModelShow) -> Option<u64> {
+    show.model_info
         .get("general.architecture")
         .and_then(|a| a.as_str())
         .and_then(|arch| show.model_info.get(&format!("{arch}.context_length")))
         .and_then(|v| v.as_u64())
-        .filter(|&t| t > 0);
-    Ok(match trained {
-        Some(t) if t < wanted.0 => (t, wanted.1),
-        _ => wanted,
-    })
+        .filter(|&t| t > 0)
+}
+
+/// How many tokens of context a conversation with `model` gets; see
+/// [`pick_limit`]. `chat` is the conversation's own context, and
+/// `server_context` the server's `OLLAMA_CONTEXT_LENGTH`, when known.
+pub async fn context_limit(
+    client: &Client,
+    model: &str,
+    chat: Option<u64>,
+    server_context: Option<u64>,
+) -> Result<(ContextLimit, ContextFacts), OllamaError> {
+    let running = client.running_models().await?;
+    let show = client.show(model).await?;
+    let mut facts = ContextFacts {
+        loaded: running
+            .iter()
+            .find(|m| m.name == model && m.context_length > 0)
+            .map(|m| m.context_length),
+        modelfile: show.parameter("num_ctx").and_then(|v| v.parse().ok()),
+        server: server_context.filter(|&c| c > 0),
+        default: 0,
+        trained: trained_context(&show),
+    };
+    let vram = hardware::gpus().await.first().map_or(0, |g| g.total);
+    facts.default = estimate::ollama_default_context(vram);
+    Ok((pick_limit(chat, &facts), facts))
 }
 
 /// What kind of failure an answer ran into.
@@ -614,6 +687,70 @@ mod tests {
         assert!(!json.contains("thinking_ms"));
         let back: Conversation = serde_json::from_str(&json).unwrap();
         assert_eq!(back, c);
+    }
+
+    #[test]
+    fn a_chat_context_is_saved_and_sent_as_num_ctx() {
+        let mut c = Conversation::new(Some("gemma4".into()));
+        c.push_user("hi");
+        // Files written before chats had their own context still open.
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(!json.contains("\"context\""));
+        let back: Conversation = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.context, None);
+        let request = serde_json::to_value(c.request("gemma4", false)).unwrap();
+        assert!(request.get("options").is_none());
+
+        c.context = Some(16384);
+        let back: Conversation = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back.context, Some(16384));
+        let request = serde_json::to_value(c.request("gemma4", false)).unwrap();
+        assert_eq!(request["options"], serde_json::json!({ "num_ctx": 16384 }));
+    }
+
+    fn facts() -> ContextFacts {
+        ContextFacts {
+            loaded: Some(8192),
+            modelfile: Some(6144),
+            server: Some(5120),
+            default: 4096,
+            trained: Some(131072),
+        }
+    }
+
+    #[test]
+    fn known_settings_come_before_what_is_loaded() {
+        let pick = |chat, f: &ContextFacts| {
+            let l = pick_limit(chat, f);
+            (l.tokens, l.source)
+        };
+        let mut f = facts();
+        // The next message reloads the model with the chat's choice.
+        assert_eq!(pick(Some(32768), &f), (32768, LimitSource::Chat));
+        // Another chat may have loaded it at 8192; this one gets 6144.
+        assert_eq!(pick(None, &f), (6144, LimitSource::Modelfile));
+        f.modelfile = None;
+        assert_eq!(pick(None, &f), (5120, LimitSource::Server));
+        f.server = None;
+        // Better than guessing from VRAM.
+        assert_eq!(pick(None, &f), (8192, LimitSource::Loaded));
+        f.loaded = None;
+        assert_eq!(pick(None, &f), (4096, LimitSource::Default));
+    }
+
+    #[test]
+    fn a_context_past_the_trained_one_is_capped() {
+        let f = ContextFacts {
+            trained: Some(8192),
+            ..facts()
+        };
+        let capped = pick_limit(Some(32768), &f);
+        assert_eq!((capped.tokens, capped.capped), (8192, true));
+        let fits = pick_limit(Some(8192), &f);
+        assert_eq!((fits.tokens, fits.capped), (8192, false));
+        // Unknown training length: trust the choice.
+        let unknown = ContextFacts { trained: None, ..f };
+        assert_eq!(pick_limit(Some(32768), &unknown).tokens, 32768);
     }
 
     #[test]

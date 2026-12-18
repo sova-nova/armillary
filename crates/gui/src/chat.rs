@@ -13,8 +13,8 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use armillary_core::chat::{
-    self, Answer, ChatSettings, Conversation, ConversationStore, JsonStore, Message, ProblemKind,
-    Role, markdown_with_line_breaks,
+    self, Answer, ChatSettings, ContextFacts, Conversation, ConversationStore, JsonStore, Message,
+    ProblemKind, Role, markdown_with_line_breaks,
 };
 use armillary_core::ollama::{self, ChatDone, Client, OllamaError};
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
@@ -52,7 +52,8 @@ pub mod qobject {
         /// The last problem: `{message, hint, kind, at}` or `{}`. `at`
         /// tells repeated errors apart.
         #[qproperty(QString, error)]
-        /// Context use: `{used, limit, source, firstVisible}`; `used` is
+        /// Context use: `{used, limit, source, capped, firstVisible,
+        /// chatContext, modelDefault, trained}`; `used` is
         /// null before the first answer.
         #[qproperty(QString, meter)]
         /// The server's OLLAMA_CONTEXT_LENGTH, set by QML from the Server
@@ -809,12 +810,23 @@ impl Worker {
         let (Some(model), Some(client)) = (self.conversation.model.clone(), &self.client) else {
             return self.queue(|mut c| c.as_mut().set_meter(QString::from("{}")));
         };
-        let meter = match chat::context_limit(client, &model, self.server_context).await {
-            Ok((limit, source)) => json!({
+        let chat_context = self.conversation.context;
+        let meter = match chat::context_limit(client, &model, chat_context, self.server_context)
+            .await
+        {
+            Ok((limit, facts)) => json!({
                 "used": self.conversation.context_used(),
-                "limit": limit,
-                "source": source.name(),
-                "firstVisible": self.conversation.first_visible(limit),
+                "limit": limit.tokens,
+                "source": limit.source.name(),
+                "capped": limit.capped,
+                "firstVisible": self.conversation.first_visible(limit.tokens),
+                // For changing the context: the chat's own choice, what it
+                // gets without one, and the most the model takes.
+                "chatContext": chat_context,
+                // What is loaded may come from a chat's own context, so
+            // it can't tell the default.
+            "modelDefault": chat::pick_limit(None, &ContextFacts { loaded: None, ..facts }).tokens,
+                "trained": facts.trained,
             }),
             // No server: nothing to measure against.
             Err(_) => json!({}),
@@ -881,6 +893,7 @@ fn conversation_json(c: &Conversation) -> Value {
         "title": c.title,
         "model": c.model,
         "think": c.think,
+        "context": c.context,
         "messages": messages,
     })
 }

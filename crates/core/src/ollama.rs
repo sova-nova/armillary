@@ -195,6 +195,17 @@ pub struct ChatRequest {
     /// any other model that sets it with HTTP 400.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub think: Option<bool>,
+    /// Model options for this request only. A `num_ctx` different from
+    /// the loaded one makes Ollama reload the model.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<ChatOptions>,
+}
+
+/// The `options` of a chat request that Armillary sets.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ChatOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub num_ctx: Option<u64>,
 }
 
 /// A piece of a streamed answer.
@@ -790,6 +801,7 @@ mod tests {
                 content: "hi".into(),
             }],
             think: None,
+            options: None,
         };
         assert!(
             serde_json::to_value(&request)
