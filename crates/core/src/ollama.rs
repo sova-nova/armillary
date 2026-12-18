@@ -177,6 +177,8 @@ pub struct ModelDetails {
     pub quantization_level: String,
 }
 
+/// Cheap to clone: clones share one connection pool.
+#[derive(Clone)]
 pub struct Client {
     base: Url,
     http: reqwest::Client,

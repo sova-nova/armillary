@@ -152,6 +152,7 @@ For a split model (`-00001-of-00003.gguf`), pass any shard; all of them are impo
 - **Server identification without root.** The Ollama API can't say who is serving or where the models live. `doctor` reads `/proc` (the owner of the listening socket is visible to every user) and asks `systemctl` about `ollama.service`.
 - **No duplicate model files.** Ollama normally stores its own copy of every imported file. When your own server uses a store on the same filesystem, `import` places the file there as a reflink (btrfs, XFS), which shares the disk blocks and takes no extra space, then confirms the server sees it before creating the model. Otherwise it uploads through the API as usual.
 - **Layer-by-layer memory estimates.** Modern models don't keep a full cache in every layer. Gemma's sliding-window layers remember only the last 1,024 tokens, and hybrid models such as Qwen3.5 replace most attention layers with a small fixed-size recurrent state. `estimate` follows llama.cpp's allocation rules for each layer, which Ollama uses to run GGUF models, and its numbers match llama.cpp's own buffer sizes exactly. The one part llama.cpp only measures at load time, the compute buffer, is shown as a labelled allowance.
+- **It only manages its own server.** Server settings such as the KV cache type only apply when `ollama serve` starts, so the desktop app can run one for you, with settings saved in `~/.config/armillary/server.toml`. It starts the server in its own process group and stops only that group, so the model runners stop with it and a server you started in a terminal, or the systemd service, is never touched.
 - **Architecture check.** Ollama doesn't publish which architectures it supports, but the names are compiled into its binary and libraries. A missing name is a strong hint that the version is too old.
 
 The reasoning behind these choices is recorded in [`docs/adr/`](docs/adr).
@@ -159,7 +160,7 @@ The reasoning behind these choices is recorded in [`docs/adr/`](docs/adr).
 ## Roadmap
 
 1. **Import helper (CLI)**: done.
-2. **Resource and tuning dashboard** (in progress, as a KDE desktop app): loaded models with their GPU/CPU split and memory gauges, a planner that estimates memory for any context length, and a parameter editor that saves tuned variants of a model (done); starting a tuned `ollama serve` (next).
+2. **Resource and tuning dashboard** (done, as a KDE desktop app): loaded models with their GPU/CPU split and memory gauges, a planner that estimates memory for any context length, a parameter editor that saves tuned variants of a model, and a server page that starts `ollama serve` with the settings you pick (flash attention, KV cache type, keep-alive and more) and shows its log.
 3. **Chat and agent front end**: streaming chat over Ollama's API, later a UI for agent tool calls and approvals.
 4. **Fedora packaging**: COPR and possibly Flatpak.
 

@@ -34,6 +34,65 @@ Kirigami.ApplicationWindow {
         id: tuner
     }
 
+    ServerControl {
+        id: server
+    }
+
+    // ── Quitting stops Armillary's own server (ADR 0005) ──
+    readonly property bool ownServer: ["starting", "running", "stopping"].includes(server.state)
+    property bool quitting: false
+
+    function stopAndQuit() {
+        quitting = true
+        showPassiveNotification("Stopping the Ollama server…")
+        server.stop()
+    }
+
+    onClosing: close => {
+        if (!ownServer)
+            return
+        close.accepted = false
+        if (quitting)
+            return
+        if (server.loadedModels > 0)
+            quitDialog.open()
+        else
+            stopAndQuit()
+    }
+
+    Connections {
+        target: server
+        function onStateChanged() {
+            if (root.quitting && !root.ownServer)
+                Qt.quit()
+        }
+    }
+
+    Kirigami.PromptDialog {
+        id: quitDialog
+        title: "Quit and stop the server?"
+        subtitle: "Armillary started this Ollama server, so it stops when Armillary quits. Loaded models will be unloaded, and an answer in progress will be cut off."
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: "Quit"
+                icon.name: "application-exit"
+                onTriggered: {
+                    quitDialog.close()
+                    root.stopAndQuit()
+                }
+            }
+        ]
+    }
+
+    // The planner starts from the cache type and parallel count of the
+    // server that answers, since that is what a model will really get.
+    function syncPlannerToServer() {
+        const e = JSON.parse(server.effective)
+        planner.cache = e.cacheType
+        planner.parallel = e.parallel
+    }
+
     property string currentPage: "overview"
 
     function showOverview() {
@@ -48,6 +107,7 @@ Kirigami.ApplicationWindow {
             planner.context = context ?? 0
         }
         currentPage = "plan"
+        syncPlannerToServer()
         pageStack.clear()
         pageStack.push(planPage, { planner: planner })
         planner.reload()
@@ -55,11 +115,18 @@ Kirigami.ApplicationWindow {
 
     function showTuner(model, context) {
         currentPage = "tune"
+        syncPlannerToServer()
         pageStack.clear()
         pageStack.push(tunePage, { tuner: tuner, planner: planner, pendingContext: context ?? 0 })
         if (model)
             tuner.model = model
         planner.reload()
+    }
+
+    function showServer() {
+        currentPage = "server"
+        pageStack.clear()
+        pageStack.push(serverPage, { server: server })
     }
 
     globalDrawer: Kirigami.GlobalDrawer {
@@ -89,6 +156,13 @@ Kirigami.ApplicationWindow {
                 checkable: true
                 checked: root.currentPage === "tune"
                 onTriggered: root.showTuner("")
+            },
+            Kirigami.Action {
+                text: "Server"
+                icon.name: "network-server"
+                checkable: true
+                checked: root.currentPage === "server"
+                onTriggered: root.showServer()
             }
         ]
     }
@@ -101,6 +175,11 @@ Kirigami.ApplicationWindow {
     Component {
         id: tunePage
         TunePage {}
+    }
+
+    Component {
+        id: serverPage
+        ServerPage {}
     }
 
     readonly property var snap: JSON.parse(live.snapshot)
@@ -128,6 +207,17 @@ Kirigami.ApplicationWindow {
                     : status.level === 2 ? Kirigami.MessageType.Warning
                     : status.level < 0 ? Kirigami.MessageType.Information
                     : Kirigami.MessageType.Positive
+                actions: [
+                    Kirigami.Action {
+                        text: "Start server"
+                        icon.name: "media-playback-start"
+                        visible: server.state === "stopped" || server.state === "exited"
+                        onTriggered: {
+                            server.start()
+                            root.showServer()
+                        }
+                    }
+                ]
             }
 
             Kirigami.InlineMessage {

@@ -39,7 +39,7 @@ Build in this order. Each stage should be useful on its own.
 
 - **Language: Rust** (decided). Cargo workspace: `crates/core` (`armillary-core`, all logic, no GUI dependency), `crates/cli` (`armillary-cli`, builds the `armillary` binary), and later `crates/gui`. Toolchain via rustup; run `cargo fmt`, `cargo clippy --all-targets` and `cargo test` before committing, and rebuild `target/release` after changes the owner will test.
 - **License: Apache-2.0** (decided). Chosen for its patent grant and permissive terms; `license = "Apache-2.0"` in Cargo.toml, full text in `LICENSE`.
-- **GUI: cxx-qt + QML + Kirigami** (decided, ADR 0004), dynamically linked against the system Qt. Needs the `lld` linker. The app may start/stop only Ollama servers it launched itself (ADR 0005).
+- **GUI: cxx-qt + QML + Kirigami** (decided, ADR 0004), dynamically linked against the system Qt. Needs the `lld` linker. The app may start/stop only Ollama servers it launched itself (ADR 0005); it starts `ollama serve` as the leader of a new process group and signals only that group. Its server settings are saved in `$XDG_CONFIG_HOME/armillary/server.toml` (`crates/core/src/server/`, `toml` crate).
 - Talk to Ollama only through its HTTP API so the backend can be swapped later (Ollama also has an OpenAI-compatible endpoint at `/v1`).
 - GGUF metadata is read directly from the file header (`crates/core/src/gguf.rs`); no need to load the model. Treat GGUF files as untrusted input: never allocate from a count or length the file claims without a limit.
 

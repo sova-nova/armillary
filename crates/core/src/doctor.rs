@@ -168,7 +168,7 @@ fn is_local(url: &Url) -> bool {
     }
 }
 
-fn server_owner(
+pub(crate) fn server_owner(
     url: &Url,
     service: Option<&ServiceInfo>,
     my_uid: Option<u32>,

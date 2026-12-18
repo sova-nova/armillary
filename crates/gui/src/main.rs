@@ -2,6 +2,7 @@
 //! (ADR 0004).
 
 mod app;
+mod control;
 mod live;
 mod planner;
 mod status;

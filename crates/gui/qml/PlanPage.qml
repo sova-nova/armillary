@@ -140,7 +140,7 @@ Kirigami.ScrollablePage {
                 onActivated: index => page.planner.cache = model[index]
             }
             Hint {
-                text: "How precisely the cache stores each value. q8_0 halves the cache with almost no quality loss; q4_0 quarters it but can blur details in long conversations. It is a server setting (OLLAMA_KV_CACHE_TYPE), so it applies to every model."
+                text: "How precisely the cache stores each value. q8_0 halves the cache with almost no quality loss; q4_0 quarters it but can blur details in long conversations. It is a server setting (OLLAMA_KV_CACHE_TYPE), so it applies to every model; change it on the Server page."
             }
             Hint {
                 visible: page.ready && page.planner.cache !== "q8_0" && page.r.hints.byCache.q8_0 !== null

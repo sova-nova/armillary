@@ -7,6 +7,7 @@ fn main() {
             "qml/MemoryBar.qml",
             "qml/PlanPage.qml",
             "qml/SegmentBar.qml",
+            "qml/ServerPage.qml",
             "qml/TunePage.qml",
         ]))
         // QApplication (Qt Widgets) is needed for KDE's desktop style, which
@@ -15,6 +16,7 @@ fn main() {
         .cpp_file("cpp/app.cpp")
         .files([
             "src/app.rs",
+            "src/control.rs",
             "src/live.rs",
             "src/planner.rs",
             "src/status.rs",
