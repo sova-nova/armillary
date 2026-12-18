@@ -405,6 +405,21 @@ fn print_plan(plan: &ImportPlan) {
     for blocker in &plan.blockers {
         println!("{}  {blocker}", label(Level::Fail));
     }
+    // The core words these for any front end; say how it's done here.
+    if plan.name_taken && plan.blockers.iter().any(|b| b.contains("already exists")) {
+        println!("       Pick another name with --name, or pass --force to replace it.");
+    }
+    if let Some(found) = &plan.projector_nearby {
+        println!(
+            "{}  {} is next to this model. If it belongs to it and you want image input, add --mmproj {}",
+            label(Level::Info),
+            display::path(found),
+            display::path(found)
+        );
+    }
+    if plan.info.is_projector {
+        println!("       Import the model file and pass this one with --mmproj.");
+    }
 }
 
 fn print_event(event: Event) {

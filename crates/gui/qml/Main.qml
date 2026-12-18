@@ -34,6 +34,13 @@ Kirigami.ApplicationWindow {
         id: tuner
     }
 
+    Importer {
+        id: importer
+        // Estimate with what the server really uses.
+        cache: JSON.parse(server.effective).cacheType ?? "f16"
+        parallel: JSON.parse(server.effective).parallel ?? 1
+    }
+
     ServerControl {
         id: server
     }
@@ -78,9 +85,12 @@ Kirigami.ApplicationWindow {
         function onStateChanged() {
             if (root.quitting && !root.ownServer)
                 Qt.quit()
-            // A server just started answering: fetch its models for chat.
-            if (server.state === "running" || server.state === "external")
+            // A server just started answering: fetch its models for chat,
+            // and check the file being imported against it.
+            if (server.state === "running" || server.state === "external") {
                 chat.refresh()
+                importer.refresh()
+            }
         }
     }
 
@@ -166,6 +176,13 @@ Kirigami.ApplicationWindow {
         chat.setContext(0)
     }
 
+    function showImporter() {
+        currentPage = "import"
+        pageStack.clear()
+        pageStack.push(importPage, { importer: importer, server: server })
+        importer.refresh()
+    }
+
     function showServer() {
         currentPage = "server"
         pageStack.clear()
@@ -194,6 +211,13 @@ Kirigami.ApplicationWindow {
                 onTriggered: root.showOverview()
             },
             Kirigami.Action {
+                text: "Import a model"
+                icon.name: "document-import"
+                checkable: true
+                checked: root.currentPage === "import"
+                onTriggered: root.showImporter()
+            },
+            Kirigami.Action {
                 text: "Tune a model"
                 icon.name: "configure"
                 checkable: true
@@ -208,6 +232,11 @@ Kirigami.ApplicationWindow {
                 onTriggered: root.showServer()
             }
         ]
+    }
+
+    Component {
+        id: importPage
+        ImportPage {}
     }
 
     Component {

@@ -48,6 +48,11 @@ pub struct ImportPlan {
     pub local_blobs: Option<PathBuf>,
     /// Bytes that may be copied, and free bytes where they would go.
     pub space: Option<(u64, u64)>,
+    /// A model with this name exists already. It is a blocker unless the
+    /// options say to replace it.
+    pub name_taken: bool,
+    /// A vision projector (mmproj) next to the model that wasn't chosen.
+    pub projector_nearby: Option<PathBuf>,
     /// Problems that stop the import.
     pub blockers: Vec<String>,
     /// Problems worth confirming before going ahead.
@@ -122,7 +127,7 @@ pub async fn plan(
     let (info, metadata) = read_header(&first)?;
     if info.is_projector {
         blockers.push(
-            "This file is a vision projector (mmproj), not a model. Import the model file and pass this one with --mmproj"
+            "This file is a vision projector (mmproj), not a model. Import the model file, and add this one to it as its projector"
                 .into(),
         );
     }
@@ -146,6 +151,7 @@ pub async fn plan(
     }
 
     // The projector, if any.
+    let mut projector_nearby = None;
     match &options.mmproj {
         Some(projector) => {
             if !read_info(projector)?.is_projector {
@@ -157,13 +163,8 @@ pub async fn plan(
             files.push(planned_file(projector, true)?);
         }
         None => {
-            if let Some(found) = plan::projector_next_to(path).filter(|_| !info.is_projector) {
-                notes.push(format!(
-                    "{} is next to this model. If it belongs to it and you want image input, add --mmproj {}",
-                    display::path(&found),
-                    display::path(&found)
-                ));
-            }
+            // Each front end says how to add it.
+            projector_nearby = plan::projector_next_to(path).filter(|_| !info.is_projector);
         }
     }
 
@@ -185,17 +186,19 @@ pub async fn plan(
             Level::Ok | Level::Info => {}
         }
     }
+    let mut name_taken = false;
     let server_version = match &facts.server {
         ServerStatus::Answering {
             version, models, ..
         } => {
             if models.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
+                name_taken = true;
                 if options.force {
-                    notes.push(format!(
-                        "{name} already exists and will be replaced (--force)"
-                    ));
+                    notes.push(format!("{name} already exists and will be replaced"));
                 } else {
-                    blockers.push(format!("A model named {name} already exists. Pick another --name, or pass --force to replace it"));
+                    blockers.push(format!(
+                        "A model named {name} already exists. Choose another name, or replace it"
+                    ));
                 }
             }
             Some(version.clone())
@@ -272,6 +275,8 @@ pub async fn plan(
         architecture_support,
         local_blobs,
         space,
+        name_taken,
+        projector_nearby,
         blockers,
         warnings,
         notes,
@@ -612,6 +617,8 @@ mod tests {
             architecture_support: arch_support,
             local_blobs: None,
             space: None,
+            name_taken: false,
+            projector_nearby: None,
             blockers: vec![],
             warnings: vec![],
             notes: vec![],

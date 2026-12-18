@@ -192,7 +192,10 @@ fn worker(qt_thread: CxxQtThread<qobject::Planner>, mut requests: UnboundedRecei
                 )
                 .await
                 {
-                    Ok(check) => check_json(&check, &request).to_string(),
+                    Ok(check) => {
+                        check_json(&check, request.cache, request.parallel, request.context)
+                            .to_string()
+                    }
                     Err(e) => fail(e.to_string()),
                 }
             };
@@ -204,13 +207,19 @@ fn worker(qt_thread: CxxQtThread<qobject::Planner>, mut requests: UnboundedRecei
     });
 }
 
-/// Byte counts are numbers; QML formats them.
-fn check_json(check: &Check, request: &Request) -> Value {
+/// The estimate as the page's memory panel reads it. `requested` is the
+/// context asked for, if any. Byte counts are numbers; QML formats them.
+pub(crate) fn check_json(
+    check: &Check,
+    cache: CacheType,
+    parallel: u64,
+    requested: Option<u64>,
+) -> Value {
     let e = &check.estimate;
     let settings = Settings {
         num_ctx: e.context,
-        cache_type: request.cache,
-        parallel: request.parallel,
+        cache_type: cache,
+        parallel,
     };
     // KV cache under other settings, for the hints next to each control.
     let kv_with = |s: Settings| {
@@ -259,7 +268,7 @@ fn check_json(check: &Check, request: &Request) -> Value {
         "total": e.total(),
         "context": e.context,
         "trainedContext": e.trained_context,
-        "requestedContext": request.context,
+        "requestedContext": requested,
         "modelfileContext": check.modelfile_context,
         "serverDefaultContext": check.server_default_context,
         "layers": {
