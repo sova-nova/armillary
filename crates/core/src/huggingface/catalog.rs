@@ -7,7 +7,19 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::estimate::{self, Fit};
 use crate::import::plan::split_shard_suffix;
+
+/// Memory a model needs beyond its weights at a small default context
+/// (KV cache and compute buffers), for the rough fit shown per quant
+/// before its header has been read.
+pub const CONTEXT_ALLOWANCE: u64 = 1 << 30;
+
+/// Where a quant of this size would land, roughly: its file size plus
+/// [`CONTEXT_ALLOWANCE`], against free GPU memory and RAM.
+pub fn rough_fit(size: u64, gpu_free: u64, ram_free: u64) -> Fit {
+    estimate::fit(size.saturating_add(CONTEXT_ALLOWANCE), gpu_free, ram_free)
+}
 
 /// A file in a repo, as the Hub lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +147,33 @@ impl Catalog {
             .or_else(|| self.projectors.first())
     }
 
+    /// The quant to offer first: the largest that fits on the GPU, with
+    /// Q4_K_M (what most people run) chosen among quants of about that
+    /// size. Unquantized files (F16, BF16, F32) are never picked: a
+    /// quantized one is nearly as good and much faster. When nothing fits
+    /// on the GPU: Q4_K_M, or else the smallest quant.
+    pub fn recommended(&self, gpu_free: u64, ram_free: u64) -> Option<&Quant> {
+        let quantized = || self.quants.iter().filter(|q| !is_unquantized(&q.label));
+        let on_gpu: Vec<&Quant> = quantized()
+            .filter(|q| rough_fit(q.size(), gpu_free, ram_free) == Fit::Gpu)
+            .collect();
+        if let Some(largest) = on_gpu.iter().map(|q| q.size()).max() {
+            let near: Vec<&&Quant> = on_gpu
+                .iter()
+                .filter(|q| q.size() as f64 >= largest as f64 * 0.95)
+                .collect();
+            return near
+                .iter()
+                .find(|q| q.label.to_ascii_uppercase().ends_with("Q4_K_M"))
+                .or_else(|| near.iter().max_by_key(|q| q.size()))
+                .map(|q| **q);
+        }
+        quantized()
+            .find(|q| q.label.to_ascii_uppercase().ends_with("Q4_K_M"))
+            .or_else(|| quantized().next())
+            .or_else(|| self.quants.first())
+    }
+
     /// Finds a quant by label, ignoring case (`q4_k_m` finds `Q4_K_M`).
     pub fn quant(&self, label: &str) -> Option<&Quant> {
         self.quants
@@ -145,7 +184,7 @@ impl Catalog {
 
 /// Paths from the Hub become paths on disk later: refuse anything that
 /// could point outside the download folder.
-fn usable_path(path: &str) -> bool {
+pub(crate) fn usable_path(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains('\\')
@@ -185,6 +224,13 @@ fn quant_token(stem: &str) -> Option<String> {
         Some(prev) if prev.eq_ignore_ascii_case("ud") => Some(format!("UD-{token}")),
         _ => Some(token),
     }
+}
+
+fn is_unquantized(label: &str) -> bool {
+    matches!(
+        label.to_ascii_uppercase().trim_start_matches("UD-"),
+        "F16" | "BF16" | "F32" | "F64" | "FP16" | "FP32"
+    )
 }
 
 fn is_quant(token: &str) -> bool {
@@ -320,6 +366,36 @@ mod tests {
         assert_eq!(
             labels(&catalog),
             ["Base-7B-Q4_K_M", "Base-7B-Instruct-Q4_K_M", "Q8_0"]
+        );
+    }
+
+    #[test]
+    fn recommends_the_largest_quant_that_fits() {
+        const GIB: u64 = 1 << 30;
+        let catalog = Catalog::from_files(&[
+            file("m-Q2_K.gguf", 3 * GIB),
+            file("m-Q4_K_S.gguf", 5 * GIB),
+            file("m-Q4_K_M.gguf", 5 * GIB + GIB / 10),
+            file("m-Q5_K_M.gguf", 5 * GIB + GIB / 5),
+            file("m-Q8_0.gguf", 8 * GIB),
+            file("m-BF16.gguf", 14 * GIB),
+        ]);
+        let pick = |gpu| catalog.recommended(gpu, 32 * GIB).unwrap().label.as_str();
+        // 12 GiB card: Q8_0 fits with room for the context; BF16 is never picked.
+        assert_eq!(pick(12 * GIB), "Q8_0");
+        assert_eq!(pick(40 * GIB), "Q8_0");
+        // 8 GiB: Q5_K_M is largest, but Q4_K_M is within 5% of it.
+        assert_eq!(pick(8 * GIB), "Q4_K_M");
+        // Nothing fits on a 2 GiB card: Q4_K_M, partly on the CPU.
+        assert_eq!(pick(2 * GIB), "Q4_K_M");
+        assert_eq!(rough_fit(5 * GIB, 8 * GIB, 0), Fit::Gpu);
+        assert_eq!(rough_fit(8 * GIB, 8 * GIB, 32 * GIB), Fit::Spills(2 * GIB));
+        assert_eq!(rough_fit(80 * GIB, 8 * GIB, 32 * GIB), Fit::DoesNotFit);
+
+        let unquantized_only = Catalog::from_files(&[file("m-F16.gguf", GIB)]);
+        assert_eq!(
+            unquantized_only.recommended(12 * GIB, 0).unwrap().label,
+            "F16"
         );
     }
 

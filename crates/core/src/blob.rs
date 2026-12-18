@@ -26,6 +26,17 @@ pub struct BlobDigest {
 }
 
 impl BlobDigest {
+    /// A digest from 64 hex digits, as the Hub publishes it.
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then(|| BlobDigest {
+            hex: hex.to_ascii_lowercase(),
+        })
+    }
+
+    pub fn hex(&self) -> &str {
+        &self.hex
+    }
+
     /// The file name Ollama uses for the blob in its store: `sha256-<hex>`.
     pub fn file_name(&self) -> String {
         format!("sha256-{}", self.hex)
@@ -192,6 +203,89 @@ pub fn reflink_support(path: &Path) -> ReflinkSupport {
     }
 }
 
+/// Extended attribute holding a digest verified for exactly this file.
+const STAMP_XATTR: &str = "user.armillary.sha256";
+
+/// Records a digest that was just verified (for example while
+/// downloading), so importing the file later can skip hashing it again.
+///
+/// The record is an extended attribute tied to this exact file: device,
+/// inode, size and modification time. A file that was edited, or copied or
+/// unpacked from elsewhere (a new inode, even with attributes preserved),
+/// no longer matches, so a stale or planted record is never trusted.
+/// Filesystems without user attributes refuse; callers can ignore that,
+/// and the file is simply hashed again when it is imported.
+pub fn stamp_digest(path: &Path, digest: &BlobDigest) -> io::Result<()> {
+    let meta = fs::metadata(path)?;
+    let value = format!("{} {}", digest.hex, identity(&meta));
+    set_xattr(path, STAMP_XATTR, value.as_bytes())
+}
+
+/// The digest [`stamp_digest`] recorded, if the file is still the same one.
+pub fn stamped_digest(path: &Path) -> Option<BlobDigest> {
+    let meta = fs::metadata(path).ok()?;
+    let value = get_xattr(path, STAMP_XATTR)?;
+    let (hex, rest) = std::str::from_utf8(&value).ok()?.split_once(' ')?;
+    (rest == identity(&meta)).then_some(())?;
+    BlobDigest::from_hex(hex)
+}
+
+fn identity(meta: &fs::Metadata) -> String {
+    format!(
+        "{} {} {} {}.{:09}",
+        meta.dev(),
+        meta.ino(),
+        meta.size(),
+        meta.mtime(),
+        meta.mtime_nsec()
+    )
+}
+
+/// Longest attribute value read back; ours are well under this.
+const MAX_XATTR: usize = 4096;
+
+/// Sets a user extended attribute on a file (not following symlinks is
+/// unnecessary here: callers pass files they created).
+pub(crate) fn set_xattr(path: &Path, name: &str, value: &[u8]) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())?;
+    let c_name = CString::new(name)?;
+    // SAFETY: valid C strings and a buffer of the given length.
+    let rc = unsafe {
+        libc::setxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Reads a user extended attribute, or `None` if it is missing, too long
+/// or unsupported.
+pub(crate) fn get_xattr(path: &Path, name: &str) -> Option<Vec<u8>> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let c_name = CString::new(name).ok()?;
+    let mut buf = vec![0u8; MAX_XATTR];
+    // SAFETY: valid C strings and a buffer of the given length.
+    let n = unsafe {
+        libc::getxattr(
+            c_path.as_ptr(),
+            c_name.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+        )
+    };
+    let n = usize::try_from(n).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
 /// The `blobs` directory of a store.
 pub fn blobs_dir(store: &Path) -> PathBuf {
     store.join("blobs")
@@ -205,6 +299,47 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ldc-blob-{name}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn stamped_digest_belongs_to_one_exact_file() {
+        let dir = temp_dir("stamp");
+        let file = dir.join("model.gguf");
+        fs::write(&file, b"weights").unwrap();
+        let digest = sha256_file(&file, |_| true).unwrap();
+        assert_eq!(stamped_digest(&file), None);
+
+        if let Err(e) = stamp_digest(&file, &digest) {
+            eprintln!("skipping: no user xattrs in {}: {e}", dir.display());
+            return;
+        }
+        assert_eq!(stamped_digest(&file), Some(digest.clone()));
+
+        // Renaming keeps the file, and the record.
+        let renamed = dir.join("renamed.gguf");
+        fs::rename(&file, &renamed).unwrap();
+        assert_eq!(stamped_digest(&renamed), Some(digest.clone()));
+
+        // A copy with the attribute carried along is a different file.
+        let copy = dir.join("copy.gguf");
+        fs::copy(&renamed, &copy).unwrap();
+        let value = get_xattr(&renamed, STAMP_XATTR).unwrap();
+        set_xattr(&copy, STAMP_XATTR, &value).unwrap();
+        assert_eq!(stamped_digest(&copy), None);
+
+        // So is the same file after an edit.
+        fs::write(&renamed, b"other weights").unwrap();
+        assert_eq!(stamped_digest(&renamed), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn digests_come_from_64_hex_digits() {
+        let hex = "7BCFCA74279608552011D3C4D11E9298934502FFA410EB21B9047A6276B87BA6";
+        let digest = BlobDigest::from_hex(hex).unwrap();
+        assert_eq!(digest.hex(), hex.to_ascii_lowercase());
+        assert_eq!(BlobDigest::from_hex("abc"), None);
+        assert_eq!(BlobDigest::from_hex(&"g".repeat(64)), None);
     }
 
     #[test]

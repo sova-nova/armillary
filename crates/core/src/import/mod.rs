@@ -131,13 +131,7 @@ pub async fn plan(
                 .into(),
         );
     }
-    if !info.has_chat_template && !info.is_projector {
-        warnings.push(
-            "No chat template is embedded, so Ollama will treat this as a plain text-completion model and chat \
-             will not work properly. Look for a GGUF of the same model that includes one"
-                .into(),
-        );
-    }
+    warnings.extend(template_warning(&info));
     if set.files.len() > 1 {
         notes.push(format!(
             "Split model: importing all {} shards",
@@ -206,20 +200,9 @@ pub async fn plan(
         _ => None,
     };
 
-    // Architecture support, checked against the binary the server runs.
-    let architecture_support = match (&info.architecture, ollama_binary(&facts)) {
-        (Some(arch), Some(binary)) => arch_support::check(arch, &binary),
-        _ => ArchSupport::Unknown,
-    };
-    if let (ArchSupport::NotMentioned { .. }, Some(arch)) =
-        (&architecture_support, &info.architecture)
-    {
-        let version = server_version.as_deref().unwrap_or("installed");
-        warnings.push(format!(
-            "Ollama {version} does not mention the `{arch}` architecture anywhere, so it most likely cannot run \
-             this model yet. Update Ollama first (re-run the install script, then restart `ollama serve`)"
-        ));
-    }
+    let (architecture_support, warning) =
+        architecture_check(&info, &facts, server_version.as_deref());
+    warnings.extend(warning);
 
     // Placement and disk space.
     let local_blobs = writable_local_blobs(&facts);
@@ -281,6 +264,89 @@ pub async fn plan(
         warnings,
         notes,
     })
+}
+
+/// What can be known about a model file before it is on disk: its
+/// metadata and whether the running Ollama knows its architecture. Used
+/// to review a file on Hugging Face from its header alone.
+#[derive(Debug, Clone)]
+pub struct HeaderReview {
+    pub info: ModelInfo,
+    /// Keyed as `/api/show` reports it, for estimating memory.
+    pub metadata: Map<String, Value>,
+    pub server_version: Option<String>,
+    pub architecture_support: ArchSupport,
+    /// Reasons this file is the wrong one to download.
+    pub blockers: Vec<String>,
+    pub warnings: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// Reviews a GGUF header with the same checks as [`plan`]. `file_name` is
+/// the file's name, for the hints only it carries (shard numbers).
+pub async fn review_header(header: &GgufHeader, file_name: &str, client: &Client) -> HeaderReview {
+    let info = ModelInfo::from_header(header, Path::new(file_name));
+    let mut blockers = Vec::new();
+    let mut notes = Vec::new();
+    if info.is_projector {
+        blockers.push("This file is a vision projector (mmproj), not a model".to_owned());
+    }
+    let mut warnings = template_warning(&info).into_iter().collect::<Vec<_>>();
+
+    let facts = doctor::probe(client).await;
+    let server_version = match &facts.server {
+        ServerStatus::Answering { version, .. } => Some(version.clone()),
+        _ => None,
+    };
+    let (architecture_support, warning) =
+        architecture_check(&info, &facts, server_version.as_deref());
+    warnings.extend(warning);
+    if server_version.is_none() {
+        notes.push(
+            "Start the Ollama server to check whether your Ollama can run this architecture".into(),
+        );
+    }
+    HeaderReview {
+        info,
+        metadata: header.model_info(),
+        server_version,
+        architecture_support,
+        blockers,
+        warnings,
+        notes,
+    }
+}
+
+fn template_warning(info: &ModelInfo) -> Option<String> {
+    (!info.has_chat_template && !info.is_projector).then(|| {
+        "No chat template is embedded, so Ollama will treat this as a plain text-completion model and chat \
+         will not work properly. Look for a GGUF of the same model that includes one"
+            .to_owned()
+    })
+}
+
+/// Architecture support, checked against the binary the server runs, and
+/// the warning to give when that Ollama most likely can't run the model.
+fn architecture_check(
+    info: &ModelInfo,
+    facts: &Facts,
+    server_version: Option<&str>,
+) -> (ArchSupport, Option<String>) {
+    let support = match (&info.architecture, ollama_binary(facts)) {
+        (Some(arch), Some(binary)) => arch_support::check(arch, &binary),
+        _ => ArchSupport::Unknown,
+    };
+    let warning = match (&support, &info.architecture) {
+        (ArchSupport::NotMentioned { .. }, Some(arch)) => {
+            let version = server_version.unwrap_or("installed");
+            Some(format!(
+                "Ollama {version} does not mention the `{arch}` architecture anywhere, so it most likely cannot run \
+                 this model yet. Update Ollama first (re-run the install script, then restart `ollama serve`)"
+            ))
+        }
+        _ => None,
+    };
+    (support, warning)
 }
 
 fn read_info(path: &Path) -> Result<ModelInfo, String> {
@@ -464,13 +530,32 @@ pub async fn execute(
 }
 
 /// Hashes on a blocking thread: it is CPU and disk work that would
-/// otherwise stall the async runtime for many seconds.
+/// otherwise stall the async runtime for many seconds. A digest verified
+/// by the download ([`blob::stamp_digest`]) is used instead when the file
+/// is still the same one.
 async fn hash(
     file: &PlannedFile,
     report: &(dyn Fn(Event) + Send + Sync),
 ) -> Result<BlobDigest, String> {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    // Verified while downloading, and the file is unchanged since.
     let path = file.path.clone();
+    let stamped = {
+        let path = path.clone();
+        tokio::task::spawn_blocking(move || blob::stamped_digest(&path))
+            .await
+            .ok()
+            .flatten()
+    };
+    if let Some(digest) = stamped {
+        report(Event::Hashing {
+            file: file.file_name.clone(),
+            done: file.size,
+            total: file.size,
+        });
+        return Ok(digest);
+    }
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::task::spawn_blocking(move || {
         // Once the import is dropped (cancelled), nobody receives, and
         // hashing stops at the next chunk.

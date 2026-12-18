@@ -15,7 +15,10 @@
 //! exist and for a private one, so both are reported as "not found".
 
 pub mod catalog;
+pub mod download;
 pub mod query;
+pub mod remote;
+pub mod settings;
 
 use std::time::Duration;
 
@@ -49,6 +52,8 @@ pub enum HubError {
     Unreachable(String),
     #[error("Hugging Face has no public model {0} (the name may be wrong, or the repo private)")]
     NotFound(String),
+    #[error("this file needs a Hugging Face login (the repo is gated or private)")]
+    NeedsLogin,
     #[error("Hugging Face is limiting requests from this address; try again in a few minutes")]
     RateLimited,
     #[error("Hugging Face answered HTTP {status} for {url}")]

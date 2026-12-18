@@ -57,27 +57,54 @@ turintech/gemma-4-E2B-it-Artemis-GGUF     2.8M downloads      24 likes  updated 
 unsloth/gemma-4-12b-it-GGUF               2.3M downloads    1.0k likes  updated 2026-07-17
 ```
 
-Give it a repo (`user/repo`, `hf.co/user/repo` or a link) to see which files you actually need. Each quant is one entry, even when it is split into several files, and files Ollama doesn't use (MTP draft heads, importance matrices) are left out:
+Give it a repo (`user/repo`, `hf.co/user/repo` or a link) to see which files you actually need. Each quant is one entry, even when it is split into several files, and files Ollama doesn't use (MTP draft heads, importance matrices) are left out. A rough badge says where each quant would run on your hardware:
 
 ```console
 $ armillary search unsloth/gemma-4-26B-A4B-it-GGUF
 unsloth/gemma-4-26B-A4B-it-GGUF  (https://huggingface.co/unsloth/gemma-4-26B-A4B-it-GGUF)
 commit c099eb48e663
 
-Quants:
-  UD-IQ2_XXS     9.2 GiB
+Quants (rough fit at a small context; GPU memory free now: 10.9 GiB):
+  UD-IQ2_XXS     9.2 GiB  partly on CPU
   ...
-  UD-Q4_K_M     15.8 GiB
+  UD-Q4_K_M     15.8 GiB  partly on CPU           <- recommended
   ...
-  BF16          47.0 GiB  (2 files)
+  BF16          47.0 GiB  too big, 2 files
 
 Image input (mmproj):
   F16            1.1 GiB  (default)
   BF16           1.1 GiB
   F32            2.1 GiB
+
+Download with: armillary download unsloth/gemma-4-26B-A4B-it-GGUF --quant UD-Q4_K_M
 ```
 
 Only public repos for now; a gated repo (one that needs a login and an accepted license) is pointed out.
+
+### Download a model
+
+`download` reads the chosen quant's header straight from Hugging Face (a few MiB, not the whole file), so you learn whether your Ollama knows the architecture and whether it fits before fetching gigabytes:
+
+```console
+$ armillary download unsloth/gemma-3-270m-it-GGUF --quant Q8_0 --no-mmproj
+...
+Checking Q8_0 before downloading...
+  Model:   gemma3, 268M parameters, Q8_0, trained context 32768
+  Ollama:  0.40.22, which mentions `gemma3`
+  Memory:  0.5 GiB at Ollama's default context (4,096 tokens): fits on the GPU
+
+  Files:   Q8_0
+  To:      ~/Models/unsloth/gemma-3-270m-it-GGUF
+  Disk:    0.3 GiB to download, 208.2 GiB free
+
+  gemma-3-270m-it-Q8_0.gguf: verified
+
+  OK   Downloaded and verified against Hugging Face's checksums.
+Import it with:
+  armillary import ~/Models/unsloth/gemma-3-270m-it-GGUF/gemma-3-270m-it-Q8_0.gguf
+```
+
+Without `--quant` it picks the largest quant that fits your GPU and asks first. Files go to `~/Models/<user>/<repo>/` (change it with `--dir`), and a vision model's image input file (`mmproj`, F16 by default) comes along unless you pass `--no-mmproj`. An interrupted download resumes where it stopped, and each file is checked against the SHA-256 Hugging Face publishes. The verified checksum is remembered on the file, so `import` doesn't hash it a second time.
 
 ### Look inside a model file
 

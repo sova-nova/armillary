@@ -8,7 +8,11 @@ use armillary_core::display;
 use armillary_core::doctor::{self, Level};
 use armillary_core::estimate::{self, CacheType, Fit};
 use armillary_core::gguf::GgufHeader;
-use armillary_core::huggingface::{self, Hub, Query, RepoId};
+use armillary_core::hardware;
+use armillary_core::huggingface::download::{self as hf_download, Download, DownloadError};
+use armillary_core::huggingface::remote::HeaderError;
+use armillary_core::huggingface::settings::{self as hf_settings, HubSettings};
+use armillary_core::huggingface::{self, Catalog, Hub, Query, RepoId};
 use armillary_core::import::{self, Done, Event, ImportOptions, ImportPlan, Verification};
 use armillary_core::model_info::{ModelInfo, format_parameter_count};
 use armillary_core::ollama::{self, Client};
@@ -59,6 +63,29 @@ enum Command {
         /// How many repos to list (most downloaded first)
         #[arg(long, default_value_t = huggingface::SEARCH_PAGE, value_parser = clap::value_parser!(u32).range(1..=300))]
         limit: u32,
+    },
+    /// Download a model from Hugging Face, checking it first
+    Download {
+        /// The repo: user/repo, hf.co/user/repo[:QUANT] or a Hugging Face link
+        repo: String,
+        /// Quant to download, e.g. Q4_K_M (default: the largest that fits your GPU)
+        #[arg(long)]
+        quant: Option<String>,
+        /// Image input file (mmproj) to download with it, e.g. F16 (default: F16 when the repo has one)
+        #[arg(long, value_name = "PRECISION", conflicts_with = "no_mmproj")]
+        mmproj: Option<String>,
+        /// Don't download an image input file
+        #[arg(long)]
+        no_mmproj: bool,
+        /// Download folder (default: ~/Models, or the folder chosen in the app)
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+        /// Don't ask before downloading
+        #[arg(long)]
+        yes: bool,
+        /// Ollama server to check the model against; overrides OLLAMA_HOST
+        #[arg(long)]
+        host: Option<String>,
     },
     /// Import a GGUF file into Ollama
     Import {
@@ -113,6 +140,23 @@ fn main() -> ExitCode {
             host,
         } => run_estimate(&model, ctx, cache, parallel, host),
         Command::Search { query, limit } => run_search(&query.join(" "), limit),
+        Command::Download {
+            repo,
+            quant,
+            mmproj,
+            no_mmproj,
+            dir,
+            yes,
+            host,
+        } => run_download(DownloadArgs {
+            repo,
+            quant,
+            mmproj,
+            no_mmproj,
+            dir,
+            yes,
+            host,
+        }),
         Command::Import {
             file,
             name,
@@ -352,26 +396,32 @@ fn run_import(
     })
 }
 
+/// "gemma4, 11.9B parameters, Q4_K_M, trained context 262144".
+fn describe_model(info: &ModelInfo) -> String {
+    let unknown = || "unknown".to_owned();
+    format!(
+        "{}, {} parameters, {}, trained context {}",
+        info.architecture.clone().unwrap_or_else(unknown),
+        if info.parameter_count > 0 {
+            format_parameter_count(info.parameter_count)
+        } else {
+            unknown()
+        },
+        info.file_type
+            .map(|t| t.to_string())
+            .unwrap_or_else(unknown),
+        info.context_length
+            .map(|c| c.to_string())
+            .unwrap_or_else(unknown),
+    )
+}
+
 fn print_plan(plan: &ImportPlan) {
     let info = &plan.info;
     let unknown = "unknown".to_owned();
     println!("Import plan");
     println!("  Name:          {}", plan.name);
-    println!(
-        "  Model:         {}, {} parameters, {}, trained context {}",
-        info.architecture.as_ref().unwrap_or(&unknown),
-        if info.parameter_count > 0 {
-            format_parameter_count(info.parameter_count)
-        } else {
-            unknown.clone()
-        },
-        info.file_type
-            .map(|t| t.to_string())
-            .unwrap_or_else(|| unknown.clone()),
-        info.context_length
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| unknown.clone()),
-    );
+    println!("  Model:         {}", describe_model(info));
     println!(
         "  Server:        {}",
         plan.server_version
@@ -474,19 +524,7 @@ fn print_event(event: Event) {
 
 /// Asks a yes/no question on the terminal; without one, the answer is no.
 fn confirm(question: &str) -> Result<bool, String> {
-    if !std::io::stdin().is_terminal() {
-        return Err("there are warnings; re-run with --yes to continue anyway".into());
-    }
-    print!("{question} [y/N] ");
-    std::io::stdout().flush().map_err(|e| e.to_string())?;
-    let mut answer = String::new();
-    std::io::stdin()
-        .read_line(&mut answer)
-        .map_err(|e| e.to_string())?;
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    ask(question, "re-run with --yes to continue anyway")
 }
 
 fn parse_cache_type(value: &str) -> Result<CacheType, String> {
@@ -679,28 +717,76 @@ async fn show_repo(hub: &Hub, id: &RepoId, wanted: Option<&str>) -> Result<(), S
         println!("No GGUF model files that Ollama can import.");
         return Ok(());
     }
+    let memory = free_memory().await;
+    let recommended = catalog
+        .recommended(memory.0, memory.1)
+        .map(|q| q.label.clone());
+    print_catalog(&catalog, wanted, recommended.as_deref(), memory);
+    if !repo.gated {
+        println!();
+        println!(
+            "Download with: armillary download {id} --quant {}",
+            wanted
+                .and_then(|w| catalog.quant(w))
+                .map(|q| q.label.as_str())
+                .or(recommended.as_deref())
+                .unwrap_or("<QUANT>")
+        );
+    }
+    Ok(())
+}
+
+/// GPU memory free for models and RAM available, for the rough fit badges.
+async fn free_memory() -> (u64, u64) {
+    let gpu = hardware::gpus()
+        .await
+        .into_iter()
+        .next()
+        .map_or(0, |g| g.total.saturating_sub(g.used));
+    let ram = hardware::ram().map_or(0, |r| r.available);
+    (gpu, ram)
+}
+
+fn print_catalog(
+    catalog: &Catalog,
+    wanted: Option<&str>,
+    recommended: Option<&str>,
+    (gpu_free, ram_free): (u64, u64),
+) {
     println!();
-    println!("Quants:");
+    println!(
+        "Quants (rough fit at a small context; GPU memory free now: {:.1} GiB):",
+        gib(gpu_free)
+    );
     let width = catalog
         .quants
         .iter()
         .map(|q| q.label.len())
+        .chain(catalog.projectors.iter().map(|p| p.label.len()))
         .max()
         .unwrap_or(0);
     for quant in &catalog.quants {
+        let fit = match huggingface::catalog::rough_fit(quant.size(), gpu_free, ram_free) {
+            Fit::Gpu => "fits on GPU",
+            Fit::Spills(_) => "partly on CPU",
+            Fit::DoesNotFit => "too big",
+        };
         let parts = match quant.files.len() {
             1 => String::new(),
-            n => format!("  ({n} files)"),
+            n => format!(", {n} files"),
         };
         let mark = match wanted {
             Some(w) if quant.label.eq_ignore_ascii_case(w) => "  <- requested",
+            None if Some(quant.label.as_str()) == recommended => "  <- recommended",
             _ => "",
         };
-        println!(
-            "  {:<width$}  {:>6.1} GiB{parts}{mark}",
+        let fit = format!("{fit}{parts}");
+        let line = format!(
+            "  {:<width$}  {:>6.1} GiB  {fit:<22}{mark}",
             quant.label,
             gib(quant.size())
         );
+        println!("{}", line.trim_end());
     }
     if let Some(w) = wanted.filter(|w| catalog.quant(w).is_none()) {
         println!();
@@ -723,7 +809,303 @@ async fn show_repo(hub: &Hub, id: &RepoId, wanted: Option<&str>) -> Result<(), S
             );
         }
     }
-    Ok(())
+}
+
+struct DownloadArgs {
+    repo: String,
+    quant: Option<String>,
+    mmproj: Option<String>,
+    no_mmproj: bool,
+    dir: Option<PathBuf>,
+    yes: bool,
+    host: Option<String>,
+}
+
+fn run_download(args: DownloadArgs) -> Result<ExitCode, String> {
+    let Query::Repo { id, quant: tag } = huggingface::query::parse(&args.repo)? else {
+        return Err(format!(
+            "{:?} is not a repo; give user/repo or a Hugging Face link (find one with `armillary search <words>`)",
+            args.repo
+        ));
+    };
+    let hub = Hub::new().map_err(|e| e.to_string())?;
+    let client = client(args.host)?;
+    let runtime = runtime()?;
+
+    let repo = runtime.block_on(hub.repo(&id)).map_err(|e| e.to_string())?;
+    if repo.gated {
+        return Err(format!(
+            "{id} needs a Hugging Face login and an accepted license. Armillary only downloads public models \
+             for now; open {} to request access",
+            hub.repo_page(&id)
+        ));
+    }
+    let catalog = repo.catalog();
+    if catalog.quants.is_empty() {
+        return Err(format!(
+            "{id} has no GGUF model files that Ollama can import"
+        ));
+    }
+    let memory = runtime.block_on(free_memory());
+    let wanted = args.quant.or(tag);
+    let recommended = catalog.recommended(memory.0, memory.1);
+    println!("{id}  (commit {})", &repo.commit[..12]);
+    print_catalog(
+        &catalog,
+        wanted.as_deref(),
+        recommended.map(|q| q.label.as_str()),
+        memory,
+    );
+    let quant = match &wanted {
+        Some(w) => catalog.quant(w).ok_or_else(|| {
+            format!("{id} has no quant named {w}; choose one from the list above")
+        })?,
+        None => recommended.ok_or("no quant to recommend")?,
+    };
+    let projector = if args.no_mmproj {
+        None
+    } else if let Some(want) = &args.mmproj {
+        Some(
+            catalog
+                .projectors
+                .iter()
+                .find(|p| p.label.eq_ignore_ascii_case(want))
+                .ok_or_else(|| format!("{id} has no image input file named {want}"))?,
+        )
+    } else {
+        catalog.default_projector()
+    };
+
+    // Check the model before fetching gigabytes of it.
+    println!();
+    println!("Checking {} before downloading...", quant.label);
+    let first = &quant.files[0];
+    let mut warnings = Vec::new();
+    match runtime.block_on(hub.read_header(&id, &repo.commit, first)) {
+        Ok(header) => {
+            let file_name = first.path.rsplit('/').next().unwrap_or(&first.path);
+            let review = runtime.block_on(import::review_header(&header, file_name, &client));
+            print_header_review(&review);
+            let check = runtime.block_on(estimate::check_gguf(
+                Some(&client),
+                &quant.label,
+                review.metadata.clone(),
+                quant.size(),
+                None,
+                CacheType::F16,
+                1,
+            ));
+            match check {
+                Ok(check) => print_fit_line(&check),
+                Err(e) => println!("{}  Could not estimate memory: {e}", label(Level::Info)),
+            }
+            for note in &review.notes {
+                println!("{}  {note}", label(Level::Info));
+            }
+            for warning in &review.warnings {
+                println!("{}  {warning}", label(Level::Warn));
+            }
+            for blocker in &review.blockers {
+                println!("{}  {blocker}", label(Level::Fail));
+            }
+            if !review.blockers.is_empty() {
+                return Err("this file is not one to download; see FAIL above".into());
+            }
+            warnings = review.warnings;
+        }
+        Err(HeaderError::TooLarge) => {
+            println!("{}  {}", label(Level::Info), HeaderError::TooLarge);
+        }
+        Err(HeaderError::Invalid(e)) => {
+            return Err(format!("{} is not a readable GGUF file: {e}", first.path));
+        }
+        Err(HeaderError::Hub(e)) => return Err(e.to_string()),
+    }
+
+    let root = match args.dir {
+        Some(dir) => std::path::absolute(&dir).map_err(|e| e.to_string())?,
+        None => HubSettings::load(&hf_settings::config_path().unwrap_or_default())?
+            .download_dir()
+            .ok_or("cannot tell where your home folder is; pass --dir")?,
+    };
+    let mut files = quant.files.clone();
+    files.extend(projector.map(|p| p.file.clone()));
+    let job = Download {
+        repo: id.clone(),
+        commit: repo.commit.clone(),
+        files,
+        root,
+    };
+    let remaining = job.remaining();
+    println!();
+    println!(
+        "  Files:   {}{}",
+        quant.label,
+        projector
+            .map(|p| format!(" + image input {}", p.label))
+            .unwrap_or_default()
+    );
+    println!("  To:      {}", display::path(&job.folder()));
+    match job.free_space() {
+        Some(free) => println!(
+            "  Disk:    {:.1} GiB to download, {:.1} GiB free",
+            gib(remaining),
+            gib(free)
+        ),
+        None => println!("  Disk:    {:.1} GiB to download", gib(remaining)),
+    }
+
+    let picked_for_you = wanted.is_none();
+    if remaining > 0 && (picked_for_you || !warnings.is_empty()) && !args.yes {
+        let question = if warnings.is_empty() {
+            "Download it?"
+        } else {
+            "Download anyway?"
+        };
+        if !ask(question, "re-run with --yes to download")? {
+            println!("Nothing was downloaded.");
+            return Ok(ExitCode::FAILURE);
+        }
+    }
+
+    println!();
+    let paths = loop {
+        match runtime.block_on(hf_download::download(&hub, &job, &print_download_event)) {
+            Ok(paths) => break paths,
+            Err(DownloadError::Changed { file, part }) => {
+                println!(
+                    "{}  {file} changed on Hugging Face since this download started.",
+                    label(Level::Warn)
+                );
+                if !ask(
+                    "Discard the partial download and start again?",
+                    "delete the .part file to start again",
+                )? {
+                    return Ok(ExitCode::FAILURE);
+                }
+                std::fs::remove_file(&part)
+                    .map_err(|e| format!("cannot delete {}: {e}", display::path(&part)))?;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+
+    println!();
+    if remaining == 0 {
+        println!("{}  Already downloaded and verified.", label(Level::Ok));
+    } else {
+        println!(
+            "{}  Downloaded and verified against Hugging Face's checksums.",
+            label(Level::Ok)
+        );
+    }
+    println!("Import it with:");
+    let model = &paths[0];
+    match projector.and(paths.last()) {
+        Some(proj) => println!(
+            "  armillary import {} --mmproj {}",
+            shell_arg(model),
+            shell_arg(proj)
+        ),
+        None => println!("  armillary import {}", shell_arg(model)),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_header_review(review: &import::HeaderReview) {
+    println!("  Model:   {}", describe_model(&review.info));
+    let arch = review.info.architecture.as_deref().unwrap_or("unknown");
+    match (&review.architecture_support, &review.server_version) {
+        (ArchSupport::Mentioned, Some(v)) => {
+            println!("  Ollama:  {v}, which mentions `{arch}`")
+        }
+        (ArchSupport::NotMentioned { .. }, Some(v)) => {
+            println!("  Ollama:  {v}, which does NOT mention `{arch}`")
+        }
+        (_, Some(v)) => println!("  Ollama:  {v} (could not check its support for `{arch}`)"),
+        (_, None) => println!("  Ollama:  not answering"),
+    }
+}
+
+fn print_fit_line(check: &estimate::Check) {
+    let ctx = check.server_default_context;
+    let verdict = match check.fit {
+        Fit::Gpu => "fits on the GPU".to_owned(),
+        Fit::Spills(bytes) => format!("{:.1} GiB would run on the CPU", gib(bytes)),
+        Fit::DoesNotFit => "does not fit in GPU memory and RAM together".to_owned(),
+    };
+    println!(
+        "  Memory:  {:.1} GiB at Ollama's default context ({} tokens): {verdict}",
+        gib(check.estimate.total()),
+        thousands(ctx)
+    );
+}
+
+fn print_download_event(event: hf_download::Event) {
+    let tty = std::io::stderr().is_terminal();
+    match event {
+        hf_download::Event::Checking { file, done, total } => {
+            let percent = (done * 100).checked_div(total).unwrap_or(100);
+            if tty {
+                eprint!("\r  Checking {file} on disk  {percent:3}%");
+                if done >= total {
+                    eprintln!();
+                }
+            }
+        }
+        hf_download::Event::Downloading {
+            file,
+            done,
+            total,
+            all_done,
+            all_total,
+        } => {
+            if tty {
+                let percent = (done * 100).checked_div(total).unwrap_or(100);
+                eprint!(
+                    "\r  Downloading {file}  {percent:3}%  ({:.1} of {:.1} GiB in all)",
+                    gib(all_done),
+                    gib(all_total)
+                );
+                if done >= total {
+                    eprintln!();
+                }
+            }
+        }
+        hf_download::Event::Finished { file, .. } => eprintln!("  {file}: verified"),
+    }
+}
+
+/// A path as a shell argument: `~/...` when that needs no quoting,
+/// otherwise the full path in single quotes.
+fn shell_arg(path: &Path) -> String {
+    let short = display::path(path);
+    let plain = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/~._-+:,@".contains(&b))
+    };
+    if plain(&short) {
+        short
+    } else {
+        format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+    }
+}
+
+/// Asks a yes/no question; without a terminal, fails with `hint`.
+fn ask(question: &str, hint: &str) -> Result<bool, String> {
+    if !std::io::stdin().is_terminal() {
+        return Err(format!("not asking without a terminal; {hint}"));
+    }
+    print!("{question} [y/N] ");
+    std::io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
 }
 
 /// 6185830 → "6.2M", 1418 → "1.4k", 950 → "950".
