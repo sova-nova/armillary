@@ -650,6 +650,15 @@ pub fn problem(error: &OllamaError) -> Problem {
             message: "The conversation no longer fits in the model's context.".into(),
             hint: Some("Chats with tools never drop earlier messages, since the model would lose track of its task. Give this chat a larger context, or start a new chat for the next task.".into()),
         },
+        OllamaError::Api { message, .. }
+            if message.contains("does not support") && message.contains("tools") =>
+        {
+            Problem {
+                kind: ProblemKind::Ollama,
+                message: "This model can't call tools.".into(),
+                hint: Some("Choose a model that lists tools among its abilities, or turn Tools off for this chat.".into()),
+            }
+        }
         OllamaError::Api { message, .. } if message.contains("invalid tool call arguments") => Problem {
             kind: ProblemKind::Ollama,
             message: "The model tried to call a tool but wrote its arguments badly, so Ollama could not read the call.".into(),
@@ -1137,6 +1146,10 @@ mod tests {
         ));
         assert_eq!(p.kind, ProblemKind::Ollama);
         assert!(p.message.contains("arguments badly"));
+        let p = problem(&api(
+            "registry.ollama.ai/library/gemma3:latest does not support tools",
+        ));
+        assert_eq!(p.message, "This model can't call tools.");
     }
 
     #[test]

@@ -6,15 +6,23 @@
 //! an answer streams, the worker also listens for Stop, and sends the
 //! growing text to the page a few times a second instead of on every
 //! token.
+//!
+//! A chat with tools on runs its turns through an [`Agent`]: the page
+//! then sees the turn as it happens, answers and tool calls in order.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use armillary_core::agent::tools::Kind;
+use armillary_core::agent::workspace::Workspace;
+use armillary_core::agent::{
+    self, Agent, CallInfo, Decision, INSTRUCTIONS, LocalAgent, STEP_LIMIT, StopReason, Update,
+};
 use armillary_core::chat::{
-    self, Answer, ChatSettings, ContextFacts, Conversation, ConversationStore, JsonStore, Message,
-    ProblemKind, Role, markdown_with_line_breaks,
+    self, Answer, Approval, ChatSettings, ContextFacts, Conversation, ConversationStore, JsonStore,
+    Message, Outcome, ProblemKind, Role, ToolCall, ToolRecord, markdown_with_line_breaks,
 };
 use armillary_core::ollama::{self, ChatDone, Client, OllamaError};
 use cxx_qt::{CxxQtThread, CxxQtType, Threading};
@@ -49,6 +57,9 @@ pub mod qobject {
         /// Whether the open conversation's model can think (and so
         /// accepts the thinking switch).
         #[qproperty(bool, can_think)]
+        /// Whether the open conversation's model can call tools (and so
+        /// gets the Tools switch).
+        #[qproperty(bool, can_use_tools)]
         /// The last problem: `{message, hint, kind, at}` or `{}`. `at`
         /// tells repeated errors apart.
         #[qproperty(QString, error)]
@@ -92,6 +103,10 @@ pub mod qobject {
         fn set_model(self: Pin<&mut Self>, model: &QString);
         #[qinvokable]
         fn set_think(self: Pin<&mut Self>, think: bool);
+        /// Turns tools on in a folder, moves them to another, or turns
+        /// them off with an empty path.
+        #[qinvokable]
+        fn set_workspace(self: Pin<&mut Self>, path: &QString);
         /// Gives the open chat its own context, in tokens; 0 goes back to
         /// the model's default. Takes effect on the next message.
         #[qinvokable]
@@ -128,6 +143,7 @@ pub struct ChatRust {
     live: QString,
     busy: bool,
     can_think: bool,
+    can_use_tools: bool,
     error: QString,
     meter: QString,
     server_context: i32,
@@ -147,6 +163,7 @@ impl Default for ChatRust {
             live: QString::from("{}"),
             busy: false,
             can_think: false,
+            can_use_tools: false,
             error: QString::from("{}"),
             meter: QString::from("{}"),
             server_context: 0,
@@ -169,6 +186,7 @@ enum Command {
     EditLast(String),
     SetModel(String),
     SetThink(bool),
+    SetWorkspace(Option<PathBuf>),
     SetContext(Option<u64>),
     Rename(String, String),
     Remove(String),
@@ -224,6 +242,11 @@ impl qobject::Chat {
     }
     pub fn set_think(self: Pin<&mut Self>, think: bool) {
         self.command(Command::SetThink(think));
+    }
+    pub fn set_workspace(self: Pin<&mut Self>, path: &QString) {
+        let path = path.to_string();
+        let path = (!path.trim().is_empty()).then(|| PathBuf::from(path));
+        self.command(Command::SetWorkspace(path));
     }
     pub fn set_context(self: Pin<&mut Self>, tokens: i32) {
         let context = u64::try_from(tokens).ok().filter(|&n| n > 0);
@@ -289,8 +312,8 @@ struct Worker {
     client: Option<Client>,
     store: Option<JsonStore>,
     conversation: Conversation,
-    /// Whether each model lists the "thinking" capability, as asked.
-    thinks: HashMap<String, bool>,
+    /// Each model's capabilities ("thinking", "tools", ...), as asked.
+    capabilities: HashMap<String, Vec<String>>,
     server_context: Option<u64>,
     /// Whether the open conversation is kept on disk.
     saved: bool,
@@ -320,7 +343,7 @@ impl Worker {
             client,
             store: JsonStore::default_dir().map(JsonStore::new),
             conversation: Conversation::new(None),
-            thinks: HashMap::new(),
+            capabilities: HashMap::new(),
             server_context: None,
             saved: settings.save_by_default,
             memory: HashMap::new(),
@@ -408,11 +431,22 @@ impl Worker {
             }
             Command::CheckLoaded => self.check_loaded().await,
             Command::Regenerate => {
+                let tools = self.conversation.tools.is_some();
                 let messages = &mut self.conversation.messages;
-                if messages.last().is_some_and(|m| m.role == Role::Assistant) {
+                // An answer that called tools has its results after it;
+                // only a final answer is replaced.
+                if messages
+                    .last()
+                    .is_some_and(|m| m.role == Role::Assistant && m.tool_calls.is_empty())
+                {
                     messages.pop();
                 }
-                if !messages.last().is_some_and(|m| m.role == Role::User) {
+                // In a chat with tools, the model can also go on from the
+                // results of its last calls (after a pause or an error).
+                let answerable = messages
+                    .last()
+                    .is_some_and(|m| m.role == Role::User || (tools && m.role == Role::Tool));
+                if !answerable {
                     return true;
                 }
                 self.publish_conversation().await && self.answer().await
@@ -458,6 +492,24 @@ impl Worker {
             Command::SetThink(think) => {
                 self.conversation.think = think;
                 self.save_if_started() && self.publish_conversation().await
+            }
+            Command::SetWorkspace(path) => {
+                match path {
+                    None => self.conversation.set_workspace(None),
+                    Some(path) => match Workspace::open(&path) {
+                        // The resolved folder, so a symlink chosen in the
+                        // dialog can't later point somewhere else.
+                        Ok(ws) => self.conversation.set_workspace(Some(ws.root())),
+                        Err(e) => {
+                            return self.fail(
+                                &format!("Tools can't use this folder: {e}"),
+                                Some("Choose a project folder: the model may read anything in it, so your whole home folder can't be used."),
+                                "other",
+                            );
+                        }
+                    },
+                }
+                self.save_if_started() && self.publish_list() && self.publish_conversation().await
             }
             Command::SetContext(context) => {
                 self.conversation.context = context;
@@ -551,6 +603,9 @@ impl Worker {
         let Some(client) = self.client.clone() else {
             return self.fail("No Ollama server address", None, "other");
         };
+        if self.conversation.tools.is_some() {
+            return self.agent_answer(client, model).await;
+        }
         let can_think = self.can_think(&model).await;
         let request = self.conversation.request(&model, can_think);
         if !self.set_busy(true) {
@@ -641,19 +696,100 @@ impl Worker {
         ending
     }
 
-    async fn can_think(&mut self, model: &str) -> bool {
-        if let Some(&known) = self.thinks.get(model) {
-            return known;
-        }
-        let Some(client) = &self.client else {
+    /// Runs one turn of a chat with tools, showing its answers and
+    /// calls as they happen.
+    async fn agent_answer(&mut self, client: Client, model: String) -> bool {
+        let can_think = self.can_think(&model).await;
+        if !self.set_busy(true) {
             return false;
-        };
-        let thinks = client
-            .show(model)
+        }
+        self.clear_error(None);
+        let loading = !client
+            .running_models()
             .await
-            .is_ok_and(|show| show.capabilities.iter().any(|c| c == "thinking"));
-        self.thinks.insert(model.to_owned(), thinks);
-        thinks
+            .is_ok_and(|running| running.iter().any(|m| m.name == model));
+        let (frontend, mut controls) = agent::connect();
+        let mut live = LiveTurn::new(loading);
+        let mut unload = false;
+        let result = {
+            let mut agent =
+                LocalAgent::new(&client, &mut self.conversation, model.clone(), can_think);
+            let run = agent.resume(frontend);
+            tokio::pin!(run);
+            let mut flush = tokio::time::interval(STREAM_FLUSH);
+            let (commands, qt_thread) = (&mut self.commands, &self.qt_thread);
+            loop {
+                tokio::select! {
+                    result = &mut run => break Some(result),
+                    Some(update) = controls.next() => live.apply(update),
+                    command = commands.recv() => match command {
+                        Some(Command::Stop) => controls.cancel(),
+                        Some(Command::Unload) => {
+                            controls.cancel();
+                            unload = true;
+                        }
+                        None => break None,
+                        // Everything else waits until the turn is over;
+                        // the page doesn't offer it meanwhile.
+                        Some(_) => {}
+                    },
+                    _ = flush.tick() => {
+                        let json = live.json().to_string();
+                        if qt_thread.queue(move |mut c| c.as_mut().set_live(QString::from(&json))).is_err() {
+                            break None;
+                        }
+                    }
+                }
+            }
+        };
+        let Some(result) = result else {
+            return false; // The page is gone.
+        };
+        if !self.queue(|mut c| c.as_mut().set_live(QString::from("{}"))) {
+            return false;
+        }
+        let alive = match result {
+            Ok(StopReason::EndTurn | StopReason::Cancelled) => true,
+            // With tools, Ollama ends an answer when the context is full
+            // instead of dropping part of it.
+            Ok(StopReason::MaxTokens) => self.fail(
+                "The answer stopped because the model's context is full.",
+                Some("Chats with tools never drop earlier messages, since the model would lose track of its task. Give this chat a larger context, or start a new chat for the next task."),
+                ProblemKind::ContextFull.name(),
+            ),
+            Ok(StopReason::MaxTurnRequests) => self.fail(
+                &format!("Paused after {STEP_LIMIT} tool calls."),
+                Some("Models sometimes go round in circles. Look over what it did, then let it go on, or tell it what to do instead."),
+                "paused",
+            ),
+            Err(e) => {
+                let p = e.problem();
+                self.fail(&p.message, p.hint.as_deref(), p.kind.name())
+            }
+        };
+        if unload {
+            self.unload_model(&client, &model).await;
+        }
+        alive && self.save() && self.set_busy(false) && self.publish_conversation().await
+    }
+
+    async fn capable(&mut self, model: &str, capability: &str) -> bool {
+        if !self.capabilities.contains_key(model) {
+            let Some(client) = &self.client else {
+                return false;
+            };
+            // A failed check counts as not capable, and is asked again.
+            let Ok(show) = client.show(model).await else {
+                return false;
+            };
+            self.capabilities
+                .insert(model.to_owned(), show.capabilities);
+        }
+        self.capabilities[model].iter().any(|c| c == capability)
+    }
+
+    async fn can_think(&mut self, model: &str) -> bool {
+        self.capable(model, "thinking").await
     }
 
     /// Re-reads models and saved conversations. Returns the model of the
@@ -664,7 +800,7 @@ impl Worker {
                 Ok(list) => {
                     let names = json!(list.iter().map(|m| &m.name).collect::<Vec<_>>()).to_string();
                     self.queue(move |mut c| c.as_mut().set_models(QString::from(&names)));
-                    self.thinks.clear();
+                    self.capabilities.clear();
                     // The server answers now, so an earlier "no server" is stale.
                     self.clear_error(Some(ProblemKind::NoServer));
                 }
@@ -772,9 +908,12 @@ impl Worker {
     }
 
     async fn publish_conversation(&mut self) -> bool {
-        let can_think = match self.conversation.model.clone() {
-            Some(model) => self.can_think(&model).await,
-            None => false,
+        let (can_think, can_use_tools) = match self.conversation.model.clone() {
+            Some(model) => (
+                self.can_think(&model).await,
+                self.capable(&model, "tools").await,
+            ),
+            None => (false, false),
         };
         let text = conversation_json(&self.conversation).to_string();
         let (saved, by_default) = (self.saved, self.settings.save_by_default);
@@ -782,6 +921,9 @@ impl Worker {
             c.as_mut().set_conversation(QString::from(&text));
             if *c.can_think() != can_think {
                 c.as_mut().set_can_think(can_think);
+            }
+            if *c.can_use_tools() != can_use_tools {
+                c.as_mut().set_can_use_tools(can_use_tools);
             }
             if *c.saved() != saved {
                 c.as_mut().set_saved(saved);
@@ -900,20 +1042,271 @@ fn live_json(answer: &Answer, loading: bool) -> Value {
 
 /// What the page needs to draw a conversation.
 fn conversation_json(c: &Conversation) -> Value {
-    let messages: Vec<Value> = c.messages.iter().map(message_json).collect();
+    // A result is shown with the call it answers.
+    let calls: HashMap<&str, &ToolCall> = c
+        .messages
+        .iter()
+        .flat_map(|m| &m.tool_calls)
+        .map(|call| (call.id.as_str(), call))
+        .collect();
+    let messages: Vec<Value> = c
+        .messages
+        .iter()
+        .map(|m| {
+            let mut json = message_json(m);
+            if let Some(record) = &m.tool {
+                let input = calls.get(record.call_id.as_str()).map(|c| &c.arguments);
+                json["call"] = record_json(record, input, &m.content);
+            }
+            json
+        })
+        .collect();
     json!({
         "id": c.id,
         "title": c.title,
         "model": c.model,
         "think": c.think,
         "context": c.context,
+        "tools": c.tools.as_ref().map(|t| json!({
+            "workspace": t.workspace,
+            "display": home_relative(&t.workspace),
+        })),
+        "instructions": c.tools.is_some().then_some(INSTRUCTIONS),
         "messages": messages,
     })
+}
+
+/// `~/project` for a folder in your home.
+fn home_relative(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home.as_deref().and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// A tool call as the page shows it, live or saved: `{title, kind,
+/// status, approval, input, output, diff}`. `status` is `running`,
+/// `waiting` or one of the outcomes.
+fn call_json(
+    title: &str,
+    kind: Kind,
+    status: &str,
+    approval: Option<Approval>,
+    input: Option<&serde_json::Map<String, Value>>,
+    output: &str,
+    diff: Option<&str>,
+) -> Value {
+    json!({
+        "title": title,
+        "kind": kind,
+        "status": status,
+        "approval": approval,
+        // Exactly what the model sent, laid out to read.
+        "input": input.map(|i| serde_json::to_string_pretty(i).unwrap_or_default()),
+        "output": output,
+        "diff": diff,
+    })
+}
+
+fn record_json(
+    r: &ToolRecord,
+    input: Option<&serde_json::Map<String, Value>>,
+    output: &str,
+) -> Value {
+    call_json(
+        &r.title,
+        r.kind,
+        outcome_name(r.outcome),
+        Some(r.approval),
+        input,
+        output,
+        r.diff.as_deref(),
+    )
+}
+
+fn outcome_name(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Completed => "completed",
+        Outcome::Failed => "failed",
+        Outcome::Declined => "declined",
+        Outcome::NotRun => "not_run",
+    }
+}
+
+/// A turn of a chat with tools as it happens: the answers and calls so
+/// far, in order.
+struct LiveTurn {
+    started: Instant,
+    loading: bool,
+    blocks: Vec<Block>,
+}
+
+enum Block {
+    Answer {
+        content: String,
+        thinking: String,
+        thinking_started: Option<Instant>,
+        thinking_ended: Option<Instant>,
+    },
+    Call {
+        info: CallInfo,
+        status: &'static str,
+        approval: Option<Approval>,
+        output: String,
+    },
+}
+
+impl LiveTurn {
+    fn new(loading: bool) -> Self {
+        LiveTurn {
+            started: Instant::now(),
+            loading,
+            blocks: Vec::new(),
+        }
+    }
+
+    /// The answer being written, starting one after a call.
+    fn answer(&mut self) -> &mut Block {
+        if !matches!(self.blocks.last(), Some(Block::Answer { .. })) {
+            self.blocks.push(Block::Answer {
+                content: String::new(),
+                thinking: String::new(),
+                thinking_started: None,
+                thinking_ended: None,
+            });
+        }
+        self.blocks.last_mut().expect("just pushed")
+    }
+
+    fn apply(&mut self, update: Update) {
+        match update {
+            Update::Thought(text) => {
+                if let Block::Answer {
+                    thinking,
+                    thinking_started,
+                    ..
+                } = self.answer()
+                {
+                    thinking_started.get_or_insert_with(Instant::now);
+                    thinking.push_str(&text);
+                }
+            }
+            Update::Text(text) => {
+                if let Block::Answer {
+                    content,
+                    thinking_started,
+                    thinking_ended,
+                    ..
+                } = self.answer()
+                {
+                    if thinking_started.is_some() {
+                        thinking_ended.get_or_insert_with(Instant::now);
+                    }
+                    content.push_str(&text);
+                }
+            }
+            Update::ToolCall(info) => {
+                let status = if info.needs_approval {
+                    "waiting"
+                } else {
+                    "running"
+                };
+                self.blocks.push(Block::Call {
+                    info,
+                    status,
+                    approval: None,
+                    output: String::new(),
+                });
+            }
+            Update::ToolCallDone(result) => {
+                for block in &mut self.blocks {
+                    if let Block::Call {
+                        info,
+                        status,
+                        approval,
+                        output,
+                    } = block
+                        && info.id == result.id
+                    {
+                        *status = outcome_name(result.outcome);
+                        *approval = Some(result.approval);
+                        *output = result.output.clone();
+                    }
+                }
+            }
+            // Approving changes comes with the approval cards; until then
+            // the model hears that changes can't be made here.
+            Update::Permission(request) => request.answer(Decision::Decline {
+                reason: Some("Armillary can't approve changes to files yet.".into()),
+            }),
+            Update::Usage { .. } => {}
+        }
+    }
+
+    fn json(&self) -> Value {
+        let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let blocks: Vec<Value> = self
+            .blocks
+            .iter()
+            .map(|block| match block {
+                Block::Answer {
+                    content,
+                    thinking,
+                    thinking_started,
+                    thinking_ended,
+                } => json!({
+                    "type": "answer",
+                    "content": content,
+                    "display": markdown_with_line_breaks(content),
+                    "thinking": thinking,
+                    "thinkingDisplay": markdown_with_line_breaks(thinking),
+                    "thinkingNow": thinking_started.is_some() && thinking_ended.is_none(),
+                    "thinkingMs": thinking_started.map(|start| {
+                        ms(thinking_ended.unwrap_or_else(Instant::now).saturating_duration_since(start))
+                    }),
+                }),
+                Block::Call {
+                    info,
+                    status,
+                    approval,
+                    output,
+                } => {
+                    let mut json = call_json(
+                        &info.title,
+                        info.kind,
+                        status,
+                        *approval,
+                        Some(&info.arguments),
+                        output,
+                        info.diff.as_ref().map(|d| d.unified.as_str()),
+                    );
+                    json["type"] = "call".into();
+                    json
+                }
+            })
+            .collect();
+        // Between a call and the next answer, the model reads again.
+        let waiting = match self.blocks.last() {
+            None => true,
+            Some(Block::Call { status, .. }) => *status != "running" && *status != "waiting",
+            Some(Block::Answer { .. }) => false,
+        };
+        json!({
+            "agent": true,
+            "loading": self.loading && self.blocks.is_empty(),
+            "waiting": waiting,
+            "elapsedMs": ms(self.started.elapsed()),
+            "blocks": blocks,
+        })
+    }
 }
 
 fn message_json(m: &Message) -> Value {
     json!({
         "role": m.role.name(),
+        "notice": m.notice,
+        "toolCalls": m.tool_calls.len(),
         "content": m.content,
         // What the page renders; `content` is what Copy copies.
         "display": markdown_with_line_breaks(&m.content),

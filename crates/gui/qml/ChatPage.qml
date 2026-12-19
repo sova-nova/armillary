@@ -1,4 +1,6 @@
+import QtCore
 import QtQuick
+import QtQuick.Dialogs
 import QtQuick.Layouts
 import QtQuick.Controls as QQC2
 import org.kde.kirigami as Kirigami
@@ -6,6 +8,8 @@ import io.github.sova_nova.armillary
 
 // Chat with one model at a time. Saved conversations on the left, the
 // open one on the right. Answers stream in as the model writes them.
+// With Tools on, the model can also look through one folder, and its
+// calls show in the conversation as cards.
 Kirigami.Page {
     id: page
 
@@ -20,6 +24,8 @@ Kirigami.Page {
     readonly property var live: JSON.parse(chat.live)
     readonly property var error: JSON.parse(chat.error)
     readonly property var meter: JSON.parse(chat.meter)
+    // `{workspace, display}` while the chat has tools on.
+    readonly property var tools: conversation.tools ?? null
     readonly property bool ownServer: ["starting", "running", "stopping"].includes(server.state)
     // Why the last failure happened, if Armillary's server log knows.
     property string logExplanation: ""
@@ -36,7 +42,8 @@ Kirigami.Page {
     readonly property int editableIndex: {
         if (chat.busy || !lastMessage) return -1
         if (lastMessage.role === "user") return messages.length - 1
-        if (lastMessage.stopped && messages.length >= 2) return messages.length - 2
+        if (lastMessage.stopped && messages.length >= 2 && messages[messages.length - 2].role === "user")
+            return messages.length - 2
         return -1
     }
     property bool editing: false
@@ -63,6 +70,11 @@ Kirigami.Page {
             event.accepted = false
         else
             send()
+    }
+    // A chosen file or folder arrives as a file:// URL.
+    function localPath(url) {
+        const text = url.toString()
+        return text.startsWith("file://") ? decodeURIComponent(text.slice(7)) : text
     }
     function copy(text) {
         clipboardHelper.text = text
@@ -263,6 +275,26 @@ Kirigami.Page {
                     QQC2.ToolTip.text: "Let the model reason before it answers. Off is faster."
                     QQC2.ToolTip.visible: hovered
                 }
+                QQC2.Switch {
+                    text: "Tools"
+                    // Also shown for a chat that has tools on with a model
+                    // that can't use them, so they can be turned off.
+                    visible: page.chat.canUseTools || !!page.tools
+                    enabled: !page.chat.busy
+                    checked: !!page.tools
+                    QQC2.ToolTip.text: "Let the model look through a folder you choose. Changes to files need your approval."
+                    QQC2.ToolTip.visible: hovered
+                    onToggled: {
+                        // The switch shows the real state; turning it on
+                        // waits for a folder.
+                        const wanted = checked
+                        checked = Qt.binding(() => !!page.tools)
+                        if (wanted)
+                            workspaceDialog.open()
+                        else
+                            page.chat.setWorkspace("")
+                    }
+                }
                 // ── Context meter: click to change this chat's context ──
                 QQC2.ToolButton {
                     id: meterBox
@@ -298,12 +330,42 @@ Kirigami.Page {
                             default: "Ollama's default for your GPU"
                         }[page.meter.source] ?? ""
                         return "How much of the model's context this conversation fills, after the last answer. The limit is " + source + ". "
-                            + "When it is full, Ollama silently stops showing the model the oldest messages. Click to change it for this chat."
+                            + (page.tools ? "With tools, nothing is dropped: when it is full, the chat stops and says so. "
+                                          : "When it is full, Ollama silently stops showing the model the oldest messages. ")
+                            + "Click to change it for this chat."
                     }
 
                     ContextPopup {
                         id: contextPopup
                     }
+                }
+            }
+
+            // ── The folder the tools work in ──
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.leftMargin: Kirigami.Units.largeSpacing
+                Layout.rightMargin: Kirigami.Units.smallSpacing
+                visible: !!page.tools
+                Kirigami.Icon {
+                    source: "folder-open"
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: Kirigami.Units.iconSizes.small
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    elide: Text.ElideMiddle
+                    text: "Tools  ·  " + (page.tools?.display ?? "")
+                    QQC2.ToolTip.text: "The model can read anything in " + (page.tools?.workspace ?? "")
+                        + " without asking, except files that look like they hold secrets. Changes to files need your approval. Nothing outside this folder can be reached."
+                    QQC2.ToolTip.visible: folderHover.hovered
+                    HoverHandler { id: folderHover }
+                }
+                QQC2.ToolButton {
+                    text: "Change folder…"
+                    icon.name: "folder-symbolic"
+                    enabled: !page.chat.busy
+                    onClicked: workspaceDialog.open()
                 }
             }
 
@@ -329,10 +391,28 @@ Kirigami.Page {
                 // While no server should answer, the banner above covers it.
                 visible: !!page.error.message && page.error.at !== page.dismissedError
                     && !(page.error.kind === "noServer" && !page.serverUp)
-                type: Kirigami.MessageType.Error
+                type: page.error.kind === "paused" ? Kirigami.MessageType.Information : Kirigami.MessageType.Error
                 text: [page.error.message ?? "",
                        page.logExplanation || (page.error.hint ?? "")].filter(t => t).join("\n")
                 actions: [
+                    Kirigami.Action {
+                        // After a pause, or an error following a tool call
+                        // (the last message then has no Retry of its own).
+                        text: page.error.kind === "paused" ? "Continue" : "Retry"
+                        icon.name: page.error.kind === "paused" ? "media-playback-start" : "view-refresh"
+                        visible: !page.chat.busy && !!page.tools && page.lastMessage?.role === "tool"
+                            && page.error.kind !== "noServer" && page.error.kind !== "contextFull"
+                        onTriggered: {
+                            page.dismissedError = page.error.at
+                            page.chat.regenerate()
+                        }
+                    },
+                    Kirigami.Action {
+                        text: "Change context…"
+                        icon.name: "configure"
+                        visible: page.error.kind === "contextFull" && !page.chat.busy
+                        onTriggered: contextPopup.openFor()
+                    },
                     Kirigami.Action {
                         text: "Show log"
                         icon.name: "text-x-log"
@@ -381,32 +461,141 @@ Kirigami.Page {
                         function onLiveChanged() { Qt.callLater(messageView.toEnd) }
                     }
 
-                    delegate: MessageItem {
+                    // The built-in instructions a chat with tools starts with.
+                    header: ColumnLayout {
+                        id: instructionsCard
+                        property bool open: false
+                        width: ListView.view.width
+                        visible: !!page.conversation.instructions
+                        height: visible ? implicitHeight + Kirigami.Units.largeSpacing : 0
+                        QQC2.ToolButton {
+                            Layout.leftMargin: Kirigami.Units.largeSpacing
+                            icon.name: instructionsCard.open ? "go-down-symbolic" : "go-next-symbolic"
+                            text: "Instructions"
+                            font: Kirigami.Theme.smallFont
+                            QQC2.ToolTip.text: "What Armillary tells the model first in every chat with tools"
+                            QQC2.ToolTip.visible: hovered
+                            onClicked: instructionsCard.open = !instructionsCard.open
+                        }
+                        QQC2.Label {
+                            Layout.fillWidth: true
+                            Layout.leftMargin: Kirigami.Units.gridUnit * 2
+                            Layout.rightMargin: Kirigami.Units.largeSpacing
+                            visible: instructionsCard.open
+                            text: page.conversation.instructions ?? ""
+                            textFormat: Text.PlainText
+                            wrapMode: Text.Wrap
+                            font: Kirigami.Theme.smallFont
+                            opacity: 0.7
+                        }
+                    }
+
+                    delegate: Loader {
+                        id: row
                         required property var modelData
                         required property int index
                         width: ListView.view.width
-                        message: modelData
-                        isLast: index === page.messages.length - 1
-                        editable: index === page.editableIndex
-                        dropMarker: index > 0 && index === (page.meter.firstVisible ?? 0)
+                        sourceComponent: modelData.role === "tool" ? toolRow
+                            : modelData.notice ? noticeRow
+                            : messageRow
+
+                        Component {
+                            id: messageRow
+                            MessageItem {
+                                message: row.modelData
+                                isLast: row.index === page.messages.length - 1
+                                editable: row.index === page.editableIndex
+                                dropMarker: row.index > 0 && row.index === (page.meter.firstVisible ?? 0)
+                            }
+                        }
+                        Component {
+                            id: toolRow
+                            ToolCard {
+                                call: row.modelData.call ?? ({})
+                            }
+                        }
+                        Component {
+                            id: noticeRow
+                            QQC2.Label {
+                                leftPadding: Kirigami.Units.largeSpacing
+                                rightPadding: Kirigami.Units.largeSpacing
+                                horizontalAlignment: Text.AlignHCenter
+                                wrapMode: Text.Wrap
+                                font: Kirigami.Theme.smallFont
+                                opacity: 0.6
+                                text: row.modelData.content
+                            }
+                        }
                     }
 
-                    // The answer being written.
-                    footer: MessageItem {
+                    // The answer being written; in a chat with tools, the
+                    // turn so far: answers and calls in order.
+                    footer: ColumnLayout {
                         width: ListView.view.width
                         visible: page.streaming
                         height: visible ? implicitHeight : 0
-                        isLive: true
-                        message: ({
-                            role: "assistant",
-                            content: page.live.content ?? "",
-                            display: page.live.display ?? "",
-                            thinking: page.live.thinking ?? "",
-                            thinkingDisplay: page.live.thinkingDisplay ?? "",
-                            model: page.conversation.model,
-                            stopped: false,
-                            stats: null
-                        })
+                        spacing: Kirigami.Units.largeSpacing
+
+                        MessageItem {
+                            Layout.fillWidth: true
+                            visible: !page.live.agent
+                            isLive: true
+                            message: ({
+                                role: "assistant",
+                                content: page.live.content ?? "",
+                                display: page.live.display ?? "",
+                                thinking: page.live.thinking ?? "",
+                                thinkingDisplay: page.live.thinkingDisplay ?? "",
+                                model: page.conversation.model,
+                                stopped: false,
+                                stats: null
+                            })
+                        }
+                        Repeater {
+                            model: page.live.agent ? page.live.blocks : []
+                            delegate: Loader {
+                                id: block
+                                required property var modelData
+                                Layout.fillWidth: true
+                                sourceComponent: modelData.type === "call" ? liveCall : liveAnswer
+                                Component {
+                                    id: liveAnswer
+                                    MessageItem {
+                                        isLive: true
+                                        liveState: ({
+                                            thinkingNow: block.modelData.thinkingNow,
+                                            thinkingMs: block.modelData.thinkingMs,
+                                            waiting: false
+                                        })
+                                        message: ({
+                                            role: "assistant",
+                                            content: block.modelData.content,
+                                            display: block.modelData.display,
+                                            thinking: block.modelData.thinking,
+                                            thinkingDisplay: block.modelData.thinkingDisplay,
+                                            model: page.conversation.model,
+                                            stopped: false,
+                                            stats: null
+                                        })
+                                    }
+                                }
+                                Component {
+                                    id: liveCall
+                                    ToolCard {
+                                        call: block.modelData
+                                    }
+                                }
+                            }
+                        }
+                        QQC2.Label {
+                            Layout.leftMargin: Kirigami.Units.largeSpacing
+                            visible: page.live.agent === true && page.live.waiting === true
+                            opacity: 0.7
+                            text: (page.live.loading
+                                    ? "Loading " + (page.conversation.model ?? "the model") + " into memory… "
+                                    : "Reading the conversation… ")
+                                + page.seconds(page.live.elapsedMs ?? 0)
+                        }
                     }
 
                     Kirigami.PlaceholderMessage {
@@ -417,9 +606,10 @@ Kirigami.Page {
                         text: page.conversation.model ? "Ask " + page.conversation.model + " something"
                             : page.models.length === 0 && !page.serverDown ? "No models installed yet"
                             : "Choose a model to start"
-                        explanation: page.chat.saved
+                        explanation: (page.tools ? "The model can look through " + page.tools.display + ". " : "")
+                            + (page.chat.saved
                             ? "This chat will be saved on this computer only, in ~/.local/share/armillary."
-                            : "This chat won't be saved: it stays in memory until you quit. Switch on Save to keep it."
+                            : "This chat won't be saved: it stays in memory until you quit. Switch on Save to keep it.")
                     }
                 }
             }
@@ -480,15 +670,20 @@ Kirigami.Page {
         property bool isLast: false
         property bool isLive: false
         property bool editable: false
+        // For a live answer: `{thinkingNow, thinkingMs, waiting, loading,
+        // elapsedMs}`.
+        property var liveState: page.live
         // Ollama no longer shows the model anything above this message.
         property bool dropMarker: false
         readonly property bool mine: message.role === "user"
         readonly property var stats: message.stats ?? null
         readonly property bool hasThinking: (message.thinking ?? "") !== ""
+        // An answer that only called tools: its calls follow as cards.
+        readonly property bool onlyCalls: (message.toolCalls ?? 0) > 0 && (message.content ?? "") === ""
         // While the model thinks, its reasoning is open; afterwards it folds
         // away, and a click opens it again.
         property bool thinkingOpen: false
-        readonly property bool showThinking: isLive ? page.live.thinkingNow === true : thinkingOpen
+        readonly property bool showThinking: isLive ? item.liveState.thinkingNow === true : thinkingOpen
 
         spacing: Kirigami.Units.smallSpacing
 
@@ -517,9 +712,9 @@ Kirigami.Page {
             icon.name: item.showThinking ? "go-down-symbolic" : "go-next-symbolic"
             font: Kirigami.Theme.smallFont
             text: {
-                if (item.isLive && page.live.thinkingNow)
-                    return "Thinking… " + page.seconds(page.live.thinkingMs ?? 0)
-                const ms = item.isLive ? page.live.thinkingMs : item.stats?.thinkingMs
+                if (item.isLive && item.liveState.thinkingNow)
+                    return "Thinking… " + page.seconds(item.liveState.thinkingMs ?? 0)
+                const ms = item.isLive ? item.liveState.thinkingMs : item.stats?.thinkingMs
                 return ms ? "Thought for " + page.seconds(ms) : "Reasoning"
             }
             onClicked: item.thinkingOpen = !item.thinkingOpen
@@ -540,12 +735,12 @@ Kirigami.Page {
         // While nothing has arrived yet: loading or reading.
         QQC2.Label {
             Layout.leftMargin: Kirigami.Units.largeSpacing
-            visible: item.isLive && page.live.waiting === true
+            visible: item.isLive && item.liveState.waiting === true
             opacity: 0.7
-            text: (page.live.loading
+            text: (item.liveState.loading
                     ? "Loading " + (page.conversation.model ?? "the model") + " into memory… "
                     : "Reading the conversation… ")
-                + page.seconds(page.live.elapsedMs ?? 0)
+                + page.seconds(item.liveState.elapsedMs ?? 0)
         }
 
         Rectangle {
@@ -554,7 +749,7 @@ Kirigami.Page {
             Layout.leftMargin: item.mine ? Kirigami.Units.gridUnit * 4 : Kirigami.Units.largeSpacing
             Layout.rightMargin: Kirigami.Units.largeSpacing
             Layout.maximumWidth: item.width - Layout.leftMargin - Layout.rightMargin
-            visible: (item.message.content ?? "") !== "" || !item.isLive
+            visible: ((item.message.content ?? "") !== "" || !item.isLive) && !item.onlyCalls
             implicitWidth: body.implicitWidth + Kirigami.Units.largeSpacing * 2
             implicitHeight: body.implicitHeight + Kirigami.Units.largeSpacing * 2
             radius: Kirigami.Units.cornerRadius
@@ -581,7 +776,7 @@ Kirigami.Page {
             Layout.leftMargin: item.mine ? 0 : Kirigami.Units.largeSpacing
             Layout.rightMargin: Kirigami.Units.largeSpacing
             Layout.alignment: item.mine ? Qt.AlignRight : Qt.AlignLeft
-            visible: !item.isLive
+            visible: !item.isLive && !item.onlyCalls
             spacing: Kirigami.Units.smallSpacing
 
             QQC2.Label {
@@ -644,6 +839,144 @@ Kirigami.Page {
         }
     }
 
+
+    // One tool call on a line: what it did and how it went. A click
+    // shows exactly what the model sent and what it got back, as plain
+    // text: file contents are data, never formatted or followed.
+    component ToolCard: ColumnLayout {
+        id: card
+        property var call: ({})
+        property bool open: false
+        readonly property string status: call.status ?? ""
+        spacing: Kirigami.Units.smallSpacing
+
+        QQC2.ItemDelegate {
+            Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            onClicked: card.open = !card.open
+            QQC2.ToolTip.text: card.open ? "Hide what the model sent and got back" : "Show what the model sent and got back"
+            QQC2.ToolTip.visible: hovered
+            QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
+
+            contentItem: RowLayout {
+                spacing: Kirigami.Units.smallSpacing
+                QQC2.BusyIndicator {
+                    visible: card.status === "running"
+                    running: visible
+                    Layout.preferredWidth: Kirigami.Units.iconSizes.small
+                    Layout.preferredHeight: Kirigami.Units.iconSizes.small
+                    padding: 0
+                }
+                Kirigami.Icon {
+                    visible: card.status !== "running"
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: Kirigami.Units.iconSizes.small
+                    source: ({
+                        waiting: "dialog-question",
+                        completed: "dialog-ok-apply",
+                        failed: "dialog-error",
+                        declined: "dialog-cancel",
+                        not_run: "media-playback-stop"
+                    })[card.status] ?? "run-build"
+                }
+                QQC2.Label {
+                    Layout.fillWidth: true
+                    text: card.call.title ?? ""
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
+                }
+                QQC2.Label {
+                    font: Kirigami.Theme.smallFont
+                    opacity: 0.6
+                    text: {
+                        if (card.status === "completed" && card.call.approval === "for_chat")
+                            return "allowed for this chat"
+                        return ({
+                            running: "running",
+                            waiting: "waiting for you",
+                            failed: "failed",
+                            declined: "declined",
+                            not_run: "not run"
+                        })[card.status] ?? ""
+                    }
+                }
+                Kirigami.Icon {
+                    implicitWidth: Kirigami.Units.iconSizes.small
+                    implicitHeight: Kirigami.Units.iconSizes.small
+                    source: card.open ? "go-down-symbolic" : "go-next-symbolic"
+                }
+            }
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.gridUnit * 2
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            visible: card.open
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Label {
+                text: "The model sent"
+                font: Kirigami.Theme.smallFont
+                opacity: 0.7
+            }
+            CodeText {
+                text: card.call.input ?? "{}"
+            }
+            QQC2.Label {
+                visible: !!card.call.diff
+                text: "The change"
+                font: Kirigami.Theme.smallFont
+                opacity: 0.7
+            }
+            CodeText {
+                visible: !!card.call.diff
+                text: card.call.diff ?? ""
+            }
+            QQC2.Label {
+                visible: (card.call.output ?? "") !== ""
+                text: "The model got back"
+                font: Kirigami.Theme.smallFont
+                opacity: 0.7
+            }
+            CodeText {
+                visible: (card.call.output ?? "") !== ""
+                text: card.call.output ?? ""
+            }
+        }
+    }
+
+    // Exact text in a fixed-width font, selectable, scrolling when long.
+    component CodeText: QQC2.ScrollView {
+        id: code
+        property string text: ""
+        Layout.fillWidth: true
+        Layout.preferredWidth: 0
+        Layout.maximumHeight: Kirigami.Units.gridUnit * 16
+        Layout.preferredHeight: codeBody.implicitHeight
+        QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
+
+        TextEdit {
+            id: codeBody
+            width: code.availableWidth
+            text: code.text
+            textFormat: TextEdit.PlainText
+            wrapMode: TextEdit.WrapAnywhere
+            readOnly: true
+            selectByMouse: true
+            font: Kirigami.Theme.fixedWidthFont
+            color: Kirigami.Theme.textColor
+            selectionColor: Kirigami.Theme.highlightColor
+            selectedTextColor: Kirigami.Theme.highlightedTextColor
+            padding: Kirigami.Units.smallSpacing
+        }
+        background: Rectangle {
+            color: Kirigami.Theme.alternateBackgroundColor
+            radius: Kirigami.Units.cornerRadius
+        }
+    }
+
     Connections {
         target: page.chat
         function onErrorChanged() {
@@ -670,6 +1003,14 @@ Kirigami.Page {
     TextEdit {
         id: clipboardHelper
         visible: false
+    }
+
+    FolderDialog {
+        id: workspaceDialog
+        title: page.tools ? "Choose another folder for the tools" : "Choose the folder the model may look through"
+        currentFolder: page.tools ? "file://" + page.tools.workspace
+            : StandardPaths.writableLocation(StandardPaths.HomeLocation)
+        onAccepted: page.chat.setWorkspace(page.localPath(selectedFolder))
     }
 
     Kirigami.PromptDialog {
