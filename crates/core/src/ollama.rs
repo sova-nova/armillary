@@ -183,15 +183,41 @@ pub struct ModelDetails {
 
 /// One message sent to `/api/chat`. Earlier answers' reasoning is not
 /// sent back: chat templates expect only the final text in the history.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ChatMessage {
-    /// `system`, `user` or `assistant`.
+    /// `system`, `user`, `assistant` or `tool`.
     pub role: String,
     pub content: String,
+    /// The calls an assistant message made.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCall>,
+    /// For a `tool` message: which tool, and which call it answers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+/// A call a model makes to one of the request's tools.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// Ollama may leave it out; the caller then makes one up.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    pub function: ToolFunction,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolFunction {
+    #[serde(default)]
+    pub name: String,
+    /// Ollama always sends an object here.
+    #[serde(default)]
+    pub arguments: serde_json::Map<String, serde_json::Value>,
 }
 
 /// What to ask `/api/chat` for.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
@@ -203,6 +229,17 @@ pub struct ChatRequest {
     /// the loaded one makes Ollama reload the model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<ChatOptions>,
+    /// Tool definitions, as `[{type: "function", function: {...}}]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<serde_json::Value>,
+    /// `Some(false)` makes an overfull request fail instead of Ollama
+    /// quietly dropping the oldest messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub truncate: Option<bool>,
+    /// `Some(false)` ends an answer when the context is full, instead of
+    /// llama.cpp discarding half the context and carrying on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shift: Option<bool>,
 }
 
 /// The `options` of a chat request that Armillary sets.
@@ -217,6 +254,9 @@ pub struct ChatOptions {
 pub struct ChatDelta {
     pub thinking: String,
     pub content: String,
+    /// Tool calls arrive whole. For models imported with their own chat
+    /// template they come only with the last piece.
+    pub tool_calls: Vec<ToolCall>,
 }
 
 /// The counts and timings Ollama sends with the last piece of an answer.
@@ -253,6 +293,7 @@ struct ChatLine {
 struct ChatLineMessage {
     content: String,
     thinking: String,
+    tool_calls: Vec<ToolCall>,
 }
 
 /// Cheap to clone: clones share one connection pool.
@@ -653,8 +694,9 @@ fn parse_chat_line(
     let delta = ChatDelta {
         thinking: line.message.thinking,
         content: line.message.content,
+        tool_calls: line.message.tool_calls,
     };
-    if !delta.thinking.is_empty() || !delta.content.is_empty() {
+    if !delta.thinking.is_empty() || !delta.content.is_empty() || !delta.tool_calls.is_empty() {
         on_delta(delta);
     }
     Ok(line.done.then_some(line.stats))
@@ -809,13 +851,51 @@ mod tests {
             [
                 ChatDelta {
                     thinking: "Hmm".into(),
-                    content: String::new()
+                    ..Default::default()
                 },
                 ChatDelta {
-                    thinking: String::new(),
-                    content: "Hi".into()
+                    content: "Hi".into(),
+                    ..Default::default()
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn parses_tool_calls_in_the_last_line() {
+        let mut deltas = Vec::new();
+        let last = br#"{"model":"m","message":{"role":"assistant","content":"","tool_calls":[{"id":"call_1","function":{"index":0,"name":"read_file","arguments":{"path":"src/main.rs"}}}]},"done":true,"done_reason":"stop"}"#;
+        let done = parse_chat_line(last, &mut |d| deltas.push(d)).unwrap();
+        assert!(done.is_some());
+        let call = &deltas[0].tool_calls[0];
+        assert_eq!(call.id, "call_1");
+        assert_eq!(call.function.name, "read_file");
+        assert_eq!(call.function.arguments["path"], "src/main.rs");
+    }
+
+    #[test]
+    fn tool_messages_carry_their_call() {
+        let message = ChatMessage {
+            role: "tool".into(),
+            content: "fn main() {}".into(),
+            tool_name: Some("read_file".into()),
+            tool_call_id: Some("call_1".into()),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&message).unwrap();
+        assert_eq!(json["tool_call_id"], "call_1");
+        assert_eq!(json["tool_name"], "read_file");
+        assert!(json.get("tool_calls").is_none());
+        // A plain message stays as it was.
+        let plain = serde_json::to_value(ChatMessage {
+            role: "user".into(),
+            content: "hi".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            plain,
+            serde_json::json!({ "role": "user", "content": "hi" })
         );
     }
 
@@ -837,9 +917,9 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".into(),
                 content: "hi".into(),
+                ..Default::default()
             }],
-            think: None,
-            options: None,
+            ..Default::default()
         };
         assert!(
             serde_json::to_value(&request)

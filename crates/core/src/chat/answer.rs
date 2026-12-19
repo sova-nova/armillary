@@ -5,8 +5,8 @@
 
 use std::time::{Duration, Instant};
 
-use super::{Message, Role, Stats};
-use crate::ollama::{ChatDelta, ChatDone};
+use super::{Message, Role, Stats, ToolCall};
+use crate::ollama::{self, ChatDelta, ChatDone};
 
 #[derive(Debug, Clone)]
 pub struct Answer {
@@ -17,6 +17,7 @@ pub struct Answer {
     thinking_ended: Option<Duration>,
     pub thinking: String,
     pub content: String,
+    pub tool_calls: Vec<ollama::ToolCall>,
 }
 
 impl Answer {
@@ -34,6 +35,7 @@ impl Answer {
             thinking_ended: None,
             thinking: String::new(),
             content: String::new(),
+            tool_calls: Vec::new(),
         }
     }
 
@@ -54,6 +56,7 @@ impl Answer {
             }
             self.content.push_str(&delta.content);
         }
+        self.tool_calls.extend(delta.tool_calls.iter().cloned());
     }
 
     /// Whether the model is still thinking, for "Thinking…" in the UI.
@@ -82,6 +85,19 @@ impl Answer {
         self.finish_at(done, Instant::now())
     }
 
+    /// Like [`finish`](Self::finish), giving calls without an id one
+    /// made from `id_prefix` and their position, since the results must
+    /// name the call they answer.
+    pub fn finish_with_ids(self, done: Option<&ChatDone>, id_prefix: &str) -> Message {
+        let mut message = self.finish(done);
+        for (i, call) in message.tool_calls.iter_mut().enumerate() {
+            if call.id.is_empty() {
+                call.id = format!("{id_prefix}{i}");
+            }
+        }
+        message
+    }
+
     fn finish_at(self, done: Option<&ChatDone>, at: Instant) -> Message {
         let ms = |d: Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         let elapsed = at.saturating_duration_since(self.sent);
@@ -97,9 +113,19 @@ impl Answer {
             load_ms: done.map_or(0, |d| d.load_duration / 1_000_000),
             done_reason: done.map(|d| d.done_reason.clone()).unwrap_or_default(),
         };
+        let tool_calls = self
+            .tool_calls
+            .into_iter()
+            .map(|c| ToolCall {
+                id: c.id,
+                name: c.function.name,
+                arguments: c.function.arguments,
+            })
+            .collect();
         Message {
             role: Role::Assistant,
             content: self.content,
+            tool_calls,
             thinking: self.thinking,
             model: Some(self.model),
             stopped: done.is_none(),
@@ -118,6 +144,7 @@ mod tests {
         ChatDelta {
             thinking: thinking.into(),
             content: content.into(),
+            tool_calls: Vec::new(),
         }
     }
 

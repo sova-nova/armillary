@@ -200,8 +200,12 @@ impl ConversationStore for JsonStore {
             path: path.clone(),
             source,
         };
-        let text =
-            serde_json::to_vec_pretty(conversation).map_err(|e| io_err(io::Error::other(e)))?;
+        // Plain chats stay version 1, so an older Armillary still opens
+        // them; chats with tools need 2.
+        let mut value =
+            serde_json::to_value(conversation).map_err(|e| io_err(io::Error::other(e)))?;
+        value["version"] = conversation.format_version().into();
+        let text = serde_json::to_vec_pretty(&value).map_err(|e| io_err(io::Error::other(e)))?;
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -272,6 +276,25 @@ mod tests {
         store.delete(&older.id).unwrap();
         store.delete(&older.id).unwrap();
         assert_eq!(store.list().unwrap().conversations.len(), 1);
+        fs::remove_dir_all(store.dir().parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_chats_with_tools_are_saved_as_version_2() {
+        let store = temp_store("versions");
+        let version = |c: &Conversation| {
+            store.save(c).unwrap();
+            let text = fs::read_to_string(store.path(&c.id).unwrap()).unwrap();
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()["version"].clone()
+        };
+        let mut plain = Conversation::new(None);
+        plain.push_user("hi");
+        assert_eq!(version(&plain), 1);
+        let mut tools = Conversation::new(None);
+        tools.set_workspace(Some(Path::new("/home/me/project")));
+        tools.push_user("hi");
+        assert_eq!(version(&tools), 2);
+        assert_eq!(store.load(&tools.id).unwrap(), tools);
         fs::remove_dir_all(store.dir().parent().unwrap()).unwrap();
     }
 

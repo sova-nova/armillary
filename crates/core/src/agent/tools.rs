@@ -12,7 +12,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
@@ -38,7 +38,7 @@ const MAX_LINE_SHOWN: usize = 200;
 const DIFF_CONTEXT: usize = 3;
 
 /// What a call does, named as in the Agent Client Protocol.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Read,
@@ -184,6 +184,23 @@ pub fn prepare(ws: &Workspace, name: &str, args: &Map<String, Value>) -> Prepare
         )),
     };
     result.unwrap_or_else(|f| Prepared::Done(f.into_output()))
+}
+
+/// The kind and title of a call without checking or running it, for
+/// calls that never ran.
+pub fn describe(name: &str, args: &Map<String, Value>) -> (Kind, String) {
+    let path = text_arg(args, "path").unwrap_or(".");
+    match name {
+        "list_directory" => (Kind::Read, format!("List {path}")),
+        "read_file" => (Kind::Read, format!("Read {path}")),
+        "search_files" => (
+            Kind::Search,
+            format!("Search for “{}”", text_arg(args, "text").unwrap_or("")),
+        ),
+        "write_file" => (Kind::Edit, format!("Write {path}")),
+        "edit_file" => (Kind::Edit, format!("Edit {path}")),
+        _ => (Kind::Read, format!("Call {name}")),
+    }
 }
 
 /// Carries out an approved proposal. The checks run again first, since
@@ -392,7 +409,7 @@ fn read_text(
         format!("Read {rel} (lines {start}–{end})")
     };
     let mut out = if whole {
-        format!("{rel} ({total} lines):\n")
+        format!("{rel} ({}):\n", count_lines(total))
     } else {
         format!("{rel}, lines {start}–{end} of {total}:\n")
     };
@@ -541,11 +558,11 @@ fn write_file(ws: &Workspace, args: &Map<String, Value>) -> Step {
     let (title, done) = match &old {
         None => (
             format!("Create {rel}"),
-            format!("Created {rel} ({lines} lines)."),
+            format!("Created {rel} ({}).", count_lines(lines)),
         ),
         Some(_) => (
             format!("Replace {rel}"),
-            format!("Replaced the content of {rel} ({lines} lines)."),
+            format!("Replaced the content of {rel} ({}).", count_lines(lines)),
         ),
     };
     Ok(Prepared::Ask(Proposal {
@@ -743,6 +760,15 @@ fn is_binary(bytes: &[u8]) -> bool {
 
 fn sha256(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
+}
+
+/// "1 line", "3 lines".
+fn count_lines(n: usize) -> String {
+    if n == 1 {
+        "1 line".to_owned()
+    } else {
+        format!("{n} lines")
+    }
 }
 
 fn text_arg<'a>(args: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
