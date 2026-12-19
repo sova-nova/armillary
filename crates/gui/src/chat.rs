@@ -1198,6 +1198,8 @@ struct LiveTurn {
     blocks: Vec<Block>,
     /// "Allow edits for this chat" is on, as far as this turn knows.
     edits_allowed: bool,
+    /// A lost reply is being asked for again: (attempt, attempts).
+    retry: Option<(u32, u32)>,
 }
 
 enum Block {
@@ -1230,6 +1232,7 @@ impl LiveTurn {
             loading,
             blocks: Vec::new(),
             edits_allowed,
+            retry: None,
         }
     }
 
@@ -1263,6 +1266,13 @@ impl LiveTurn {
     /// Takes in an update; a permission request is handed back to be
     /// kept until the user answers it.
     fn apply(&mut self, update: Update) -> Option<PermissionRequest> {
+        // Anything from the model means the reply arrived this time.
+        if matches!(
+            update,
+            Update::Text(_) | Update::Thought(_) | Update::ToolCall(_) | Update::Usage { .. }
+        ) {
+            self.retry = None;
+        }
         match update {
             Update::Thought(text) => {
                 if let Block::Answer {
@@ -1331,6 +1341,7 @@ impl LiveTurn {
                 return Some(request);
             }
             Update::Usage { .. } => {}
+            Update::Retrying { attempt, attempts } => self.retry = Some((attempt, attempts)),
         }
         None
     }
@@ -1394,6 +1405,9 @@ impl LiveTurn {
             "loading": self.loading && self.blocks.is_empty(),
             "waiting": waiting,
             "elapsedMs": ms(self.started.elapsed()),
+            "retry": self.retry.map_or(Value::Null, |(attempt, attempts)| {
+                json!({ "attempt": attempt, "attempts": attempts })
+            }),
             "blocks": blocks,
         })
     }

@@ -10,10 +10,15 @@ use std::collections::HashSet;
 use super::tools::{self, Kind, Prepared};
 use super::workspace::Workspace;
 use super::{
-    Agent, AgentError, CallInfo, CallResult, Decision, Frontend, STEP_LIMIT, StopReason, Update,
+    Agent, AgentError, CallInfo, CallResult, Decision, Frontend, REPLY_ATTEMPTS, STEP_LIMIT,
+    StopReason, Update,
 };
 use crate::chat::{Answer, Approval, Conversation, Message, Outcome, Role, ToolCall, ToolRecord};
 use crate::ollama::Client;
+
+/// More output tokens than this with nothing delivered means the reply was
+/// lost on the way. A model that really says nothing writes one or two.
+const LOST_AFTER_TOKENS: u64 = 4;
 
 /// What the model is told about a call that never ran.
 const NOT_RUN: &str = "Not run: the user stopped before this call ran.";
@@ -62,6 +67,8 @@ impl<'a> LocalAgent<'a> {
         // calls without results, which the model must not be sent.
         self.close_open_calls(frontend);
         let mut calls = 0;
+        // Attempts at the reply being asked for now.
+        let mut attempt = 1;
         loop {
             if frontend.is_cancelled() {
                 return Ok(StopReason::Cancelled);
@@ -104,6 +111,20 @@ impl<'a> LocalAgent<'a> {
                     return Ok(StopReason::Cancelled);
                 }
             };
+            let lost = answer.content.is_empty()
+                && answer.thinking.is_empty()
+                && answer.tool_calls.is_empty()
+                && done.done_reason == "stop"
+                && done.eval_count > LOST_AFTER_TOKENS;
+            if lost && attempt < REPLY_ATTEMPTS {
+                attempt += 1;
+                frontend.send(Update::Retrying {
+                    attempt,
+                    attempts: REPLY_ATTEMPTS,
+                });
+                continue;
+            }
+            attempt = 1;
             frontend.send(Update::Usage {
                 used: done.prompt_eval_count + done.eval_count,
             });
@@ -360,6 +381,15 @@ mod tests {
         )
     }
 
+    /// A reply with nothing in it, after the model wrote `tokens`.
+    fn empty(tokens: u64) -> String {
+        format!(
+            "{}\n",
+            json!({"message": {"role": "assistant", "content": ""}, "done": true,
+                   "done_reason": "stop", "prompt_eval_count": 100, "eval_count": tokens})
+        )
+    }
+
     /// A reply that calls tools, which, as for imported models, come with
     /// the last line.
     fn calls(list: &[(&str, &str, Value)]) -> String {
@@ -445,6 +475,7 @@ mod tests {
                 Update::ToolCall(c) => format!("call {}", c.title),
                 Update::ToolCallDone(r) => format!("done {} {:?}", r.id, r.outcome),
                 Update::Usage { used } => format!("usage {used}"),
+                Update::Retrying { attempt, attempts } => format!("retry {attempt} of {attempts}"),
             });
         }
         heard
@@ -513,6 +544,63 @@ mod tests {
         assert!(result["content"].as_str().unwrap().contains("src/"));
         let call = &bodies[1]["messages"][2];
         assert_eq!(call["tool_calls"][0]["function"]["name"], "list_directory");
+    }
+
+    #[tokio::test]
+    async fn a_lost_reply_is_asked_for_again() {
+        let mut s = setup(
+            "loop-lost",
+            vec![
+                calls(&[("c1", "list_directory", json!({"path": "."}))]),
+                empty(40),
+                says("There is a src folder."),
+            ],
+        )
+        .await;
+        let (result, heard) = turn(&mut s, "What is here?", never_asked).await;
+        assert_eq!(result.unwrap(), StopReason::EndTurn);
+        assert_eq!(
+            heard,
+            [
+                "usage 55",
+                "call Listed .",
+                "done c1 Completed",
+                "retry 2 of 3",
+                "text There is a src folder.",
+                "usage 110"
+            ]
+        );
+        // The lost reply leaves nothing behind, and the request goes again
+        // unchanged.
+        let roles: Vec<_> = s.conversation.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [Role::User, Role::Assistant, Role::Tool, Role::Assistant]
+        );
+        let bodies = s.bodies().await;
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[1], bodies[2]);
+    }
+
+    #[tokio::test]
+    async fn gives_up_after_three_lost_replies_and_keeps_the_last() {
+        let mut s = setup("loop-lost-thrice", vec![empty(40), empty(41), empty(42)]).await;
+        let (result, heard) = turn(&mut s, "What is here?", never_asked).await;
+        assert_eq!(result.unwrap(), StopReason::EndTurn);
+        assert_eq!(heard, ["retry 2 of 3", "retry 3 of 3", "usage 142"]);
+        let last = s.conversation.messages.last().unwrap();
+        assert_eq!(last.role, Role::Assistant);
+        assert!(last.content.is_empty());
+        assert_eq!(s.bodies().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_says_nothing_is_not_retried() {
+        let mut s = setup("loop-quiet", vec![empty(1)]).await;
+        let (result, heard) = turn(&mut s, "What is here?", never_asked).await;
+        assert_eq!(result.unwrap(), StopReason::EndTurn);
+        assert_eq!(heard, ["usage 101"]);
+        assert_eq!(s.bodies().await.len(), 1);
     }
 
     #[tokio::test]

@@ -623,7 +623,10 @@ Kirigami.Page {
                             Layout.leftMargin: Kirigami.Units.largeSpacing
                             visible: page.live.agent === true && page.live.waiting === true
                             opacity: 0.7
-                            text: (page.live.loading
+                            text: (page.live.retry
+                                    ? "A reply from the model got lost on the way; asking again ("
+                                      + page.live.retry.attempt + " of " + page.live.retry.attempts + ")… "
+                                    : page.live.loading
                                     ? "Loading " + (page.conversation.model ?? "the model") + " into memory… "
                                     : "Reading the conversation… ")
                                 + page.seconds(page.live.elapsedMs ?? 0)

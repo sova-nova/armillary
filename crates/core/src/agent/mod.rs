@@ -61,6 +61,11 @@ Use the tools to look at its files before answering questions about them, and ke
 /// to ask whether to go on.
 pub const STEP_LIMIT: usize = 25;
 
+/// Times one reply is asked for when it gets lost on the way: the model
+/// wrote tokens but none of them arrived. llama-server drops gemma4's
+/// replies like this after a tool result, about half the time.
+pub const REPLY_ATTEMPTS: u32 = 3;
+
 /// Why a turn ended, as ACP names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
@@ -90,6 +95,9 @@ pub enum Update {
     Permission(PermissionRequest),
     /// Context in use after an answer: its prompt plus what it wrote.
     Usage { used: u64 },
+    /// The last reply got lost on the way, so the same request goes again:
+    /// `attempt` of [`REPLY_ATTEMPTS`]. Nothing of the lost reply is kept.
+    Retrying { attempt: u32, attempts: u32 },
 }
 
 /// A call as the model made it.
