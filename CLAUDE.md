@@ -30,12 +30,12 @@ Build in this order. Each stage should be useful on its own.
    - Estimate KV cache memory for a given `num_ctx` from model metadata, against available VRAM.
    - Edit Modelfile parameters visually (`num_ctx`, sampling, `num_gpu`, stop tokens, system prompt) and recreate the model.
    - Surface server env settings (flash attention, KV cache type, keep-alive).
-3. **Chat and harness front end.** In progress: streaming chat with Unload, saved or in-memory chats, a context meter whose popover sets a per-chat context. The agent-loop UI is not started.
+3. **Chat and harness front end.** In progress: streaming chat with Unload, saved or in-memory chats, a context meter whose popover sets a per-chat context, and agent chats (`crates/core/src/agent/`): a Tools switch gives the model one workspace folder (jail in `workspace.rs`), five tools (list, read, search; write and edit with a diff and approval), and the `Agent` seam shaped after ACP that the GUI drives; `LocalAgent` is the built-in loop over `/api/chat`. Tool chats are saved as format version 2 and send `truncate: false` and `shift: false`.
    - A pleasant chat view over Ollama's HTTP API (`/api/chat`, streaming).
    - Later: the UI for the owner's own agent loop, showing tool calls, approval prompts, and a context-usage meter.
 4. **Fedora packaging** (later): RPM spec or COPR repo, and possibly a Flatpak.
 
-Finding and downloading GGUFs from Hugging Face is done (`crates/core/src/huggingface/`: public repos only, no login yet). Next: back to chat and the agent-loop UI, unless the owner picks something else.
+Finding and downloading GGUFs from Hugging Face is done (`crates/core/src/huggingface/`: public repos only, no login yet). Agent chats with file tools are done; shell commands, MCP and an external ACP agent are later slices, each to be designed with the owner first.
 
 ## Tech direction
 

@@ -26,6 +26,9 @@ Kirigami.Page {
     readonly property var meter: JSON.parse(chat.meter)
     // `{workspace, display}` while the chat has tools on.
     readonly property var tools: conversation.tools ?? null
+    // "Allow edits for this chat": a running turn knows best.
+    readonly property bool editsAllowed: streaming && live.agent ? live.editsAllowed === true
+        : conversation.editsAllowed === true
     readonly property bool ownServer: ["starting", "running", "stopping"].includes(server.state)
     // Why the last failure happened, if Armillary's server log knows.
     property string logExplanation: ""
@@ -360,6 +363,16 @@ Kirigami.Page {
                         + " without asking, except files that look like they hold secrets. Changes to files need your approval. Nothing outside this folder can be reached."
                     QQC2.ToolTip.visible: folderHover.hovered
                     HoverHandler { id: folderHover }
+                }
+                Kirigami.Chip {
+                    visible: page.editsAllowed
+                    text: "Edits allowed"
+                    icon.name: "document-edit"
+                    checkable: false
+                    closable: true
+                    QQC2.ToolTip.text: "The model changes files in this folder without asking, until you close this chat. Files that look like they hold secrets are still asked about. Click ✕ to be asked again."
+                    QQC2.ToolTip.visible: hovered
+                    onRemoved: page.chat.revokeEdits()
                 }
                 QQC2.ToolButton {
                     text: "Change folder…"
@@ -848,6 +861,9 @@ Kirigami.Page {
         property var call: ({})
         property bool open: false
         readonly property string status: call.status ?? ""
+        // Set while the call waits for your answer: `{secret, offerForChat}`.
+        readonly property var ask: call.ask ?? null
+        property bool declining: false
         spacing: Kirigami.Units.smallSpacing
 
         QQC2.ItemDelegate {
@@ -909,11 +925,78 @@ Kirigami.Page {
             }
         }
 
+        // ── Waiting for you: what would change, and the choice ──
         ColumnLayout {
             Layout.fillWidth: true
             Layout.leftMargin: Kirigami.Units.gridUnit * 2
             Layout.rightMargin: Kirigami.Units.largeSpacing
-            visible: card.open
+            visible: !!card.ask
+            spacing: Kirigami.Units.smallSpacing
+
+            QQC2.Label {
+                Layout.fillWidth: true
+                visible: card.ask?.secret === true
+                wrapMode: Text.Wrap
+                color: Kirigami.Theme.negativeTextColor
+                text: "This file looks like it may hold secrets, such as keys or passwords. "
+                    + (card.call.kind === "edit" ? "Check the change carefully." : "If you allow it, the model sees its contents.")
+            }
+            DiffView {
+                visible: !!card.call.diff
+                text: card.call.diff ?? ""
+            }
+            // No button is the default: an approval is always a click.
+            RowLayout {
+                visible: !card.declining
+                QQC2.Button {
+                    text: "Allow"
+                    icon.name: "dialog-ok-apply"
+                    onClicked: page.chat.allow(card.call.id)
+                }
+                QQC2.Button {
+                    visible: card.ask?.offerForChat === true
+                    text: "Allow edits for this chat"
+                    QQC2.ToolTip.text: "Allow this change and every later edit in this folder without asking, until you close the chat. Files that look like they hold secrets are still asked about."
+                    QQC2.ToolTip.visible: hovered
+                    onClicked: page.chat.allowForChat(card.call.id)
+                }
+                QQC2.Button {
+                    text: "Decline…"
+                    icon.name: "dialog-cancel"
+                    onClicked: {
+                        card.declining = true
+                        reasonField.forceActiveFocus()
+                    }
+                }
+            }
+            RowLayout {
+                visible: card.declining
+                QQC2.TextField {
+                    id: reasonField
+                    Layout.fillWidth: true
+                    placeholderText: "Why, or what to do instead (optional; the model sees this)"
+                    onAccepted: page.chat.decline(card.call.id, text)
+                }
+                QQC2.Button {
+                    text: "Decline"
+                    icon.name: "dialog-cancel"
+                    onClicked: page.chat.decline(card.call.id, reasonField.text)
+                }
+                QQC2.Button {
+                    text: "Back"
+                    onClicked: {
+                        card.declining = false
+                        reasonField.text = ""
+                    }
+                }
+            }
+        }
+
+        ColumnLayout {
+            Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.gridUnit * 2
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            visible: card.open && !card.ask
             spacing: Kirigami.Units.smallSpacing
 
             QQC2.Label {
@@ -930,7 +1013,7 @@ Kirigami.Page {
                 font: Kirigami.Theme.smallFont
                 opacity: 0.7
             }
-            CodeText {
+            DiffView {
                 visible: !!card.call.diff
                 text: card.call.diff ?? ""
             }
@@ -944,6 +1027,73 @@ Kirigami.Page {
                 visible: (card.call.output ?? "") !== ""
                 text: card.call.output ?? ""
             }
+        }
+    }
+
+    // A unified diff, added lines green and removed lines red. Each line
+    // is plain text. Very long diffs show their start until asked.
+    component DiffView: ColumnLayout {
+        id: diff
+        property string text: ""
+        property bool showAll: false
+        readonly property int limit: 400
+        readonly property var lines: {
+            const all = text.split("\n")
+            if (all.length > 0 && all[all.length - 1] === "")
+                all.pop()
+            return all
+        }
+        Layout.fillWidth: true
+        Layout.preferredWidth: 0
+        spacing: Kirigami.Units.smallSpacing
+
+        QQC2.ScrollView {
+            id: diffScroll
+            Layout.fillWidth: true
+            Layout.maximumHeight: Kirigami.Units.gridUnit * 24
+            Layout.preferredHeight: diffLines.implicitHeight
+            QQC2.ScrollBar.horizontal.policy: QQC2.ScrollBar.AlwaysOff
+
+            Column {
+                id: diffLines
+                width: diffScroll.availableWidth
+                Repeater {
+                    model: diff.showAll ? diff.lines : diff.lines.slice(0, diff.limit)
+                    delegate: Rectangle {
+                        id: line
+                        required property string modelData
+                        // File headers start with --- and +++, not changes.
+                        readonly property string mark: modelData.startsWith("+++") || modelData.startsWith("---")
+                            ? "h" : modelData.charAt(0)
+                        width: diffLines.width
+                        height: lineText.implicitHeight
+                        color: mark === "+" ? Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.positiveTextColor, 0.2)
+                            : mark === "-" ? Kirigami.ColorUtils.tintWithAlpha(Kirigami.Theme.backgroundColor, Kirigami.Theme.negativeTextColor, 0.2)
+                            : "transparent"
+                        QQC2.Label {
+                            id: lineText
+                            width: parent.width
+                            leftPadding: Kirigami.Units.smallSpacing
+                            rightPadding: Kirigami.Units.smallSpacing
+                            text: line.modelData
+                            textFormat: Text.PlainText
+                            wrapMode: Text.WrapAnywhere
+                            font: Kirigami.Theme.fixedWidthFont
+                            opacity: line.mark === "@" || line.mark === "h" || line.mark === "\\" ? 0.6 : 1
+                        }
+                    }
+                }
+            }
+            background: Rectangle {
+                color: Kirigami.Theme.alternateBackgroundColor
+                radius: Kirigami.Units.cornerRadius
+            }
+        }
+        QQC2.Button {
+            visible: !diff.showAll && diff.lines.length > diff.limit
+            flat: true
+            text: "Show all " + diff.lines.length.toLocaleString(Qt.locale(), "f", 0) + " lines"
+            onClicked: diff.showAll = true
         }
     }
 

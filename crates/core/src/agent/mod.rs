@@ -21,6 +21,9 @@
 //! | [`Update::Permission`] and its [`Decision`] | `session/request_permission` |
 //! | [`Controls::cancel`] | `session/cancel` |
 //!
+//! [`Controls::revoke_edits`] withdraws "allow edits for this chat" while
+//! a turn runs; ACP leaves the scope of `allow_always` to the agent.
+//!
 //! [`connect`] makes the two ends of one turn: the agent gets a
 //! [`Frontend`] to report through, and the app keeps the [`Controls`] to
 //! read the updates, answer permission requests and stop the turn.
@@ -31,6 +34,8 @@ pub mod tools;
 pub mod workspace;
 
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -150,6 +155,7 @@ pub enum Decision {
 pub struct Frontend {
     updates: mpsc::UnboundedSender<Update>,
     cancel: watch::Receiver<bool>,
+    revoked: Arc<AtomicBool>,
 }
 
 /// The app's end of a turn.
@@ -157,20 +163,24 @@ pub struct Frontend {
 pub struct Controls {
     updates: mpsc::UnboundedReceiver<Update>,
     cancel: watch::Sender<bool>,
+    revoked: Arc<AtomicBool>,
 }
 
 /// Makes the two ends of one turn.
 pub fn connect() -> (Frontend, Controls) {
     let (updates_tx, updates_rx) = mpsc::unbounded_channel();
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let revoked = Arc::new(AtomicBool::new(false));
     (
         Frontend {
             updates: updates_tx,
             cancel: cancel_rx,
+            revoked: Arc::clone(&revoked),
         },
         Controls {
             updates: updates_rx,
             cancel: cancel_tx,
+            revoked,
         },
     )
 }
@@ -186,12 +196,24 @@ impl Controls {
     pub fn cancel(&self) {
         self.cancel.send_replace(true);
     }
+
+    /// Withdraws "allow edits for this chat": the next change is asked
+    /// about again.
+    pub fn revoke_edits(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Frontend {
     pub fn send(&self, update: Update) {
         // If the app stopped listening, the turn notices through `cancel`.
         let _ = self.updates.send(update);
+    }
+
+    /// Whether the user withdrew "allow edits for this chat" since the
+    /// last time this was asked.
+    pub fn take_revoked(&self) -> bool {
+        self.revoked.swap(false, Ordering::SeqCst)
     }
 
     pub fn is_cancelled(&self) -> bool {

@@ -43,11 +43,24 @@ impl<'a> LocalAgent<'a> {
     }
 
     async fn run(&mut self, mut frontend: Frontend) -> Result<StopReason, AgentError> {
+        let result = self.turn(&mut frontend).await;
+        // Withdrawn after the last change: it still ends with the turn.
+        self.check_revoked(&frontend);
+        result
+    }
+
+    fn check_revoked(&mut self, frontend: &Frontend) {
+        if frontend.take_revoked() {
+            self.conversation.edits_allowed = false;
+        }
+    }
+
+    async fn turn(&mut self, frontend: &mut Frontend) -> Result<StopReason, AgentError> {
         let tools = self.conversation.tools.clone().ok_or(AgentError::NoTools)?;
         let ws = Workspace::open(&tools.workspace)?;
         // A turn that ended abruptly (the app quit mid-call) may have left
         // calls without results, which the model must not be sent.
-        self.close_open_calls(&frontend);
+        self.close_open_calls(frontend);
         let mut calls = 0;
         loop {
             if frontend.is_cancelled() {
@@ -87,7 +100,7 @@ impl<'a> LocalAgent<'a> {
                         self.conversation
                             .push(answer.finish_with_ids(None, &prefix));
                     }
-                    self.close_open_calls(&frontend);
+                    self.close_open_calls(frontend);
                     return Ok(StopReason::Cancelled);
                 }
             };
@@ -106,8 +119,8 @@ impl<'a> LocalAgent<'a> {
                 });
             }
             for call in &made {
-                if frontend.is_cancelled() || !self.run_call(&ws, call, &mut frontend).await {
-                    self.close_open_calls(&frontend);
+                if frontend.is_cancelled() || !self.run_call(&ws, call, frontend).await {
+                    self.close_open_calls(frontend);
                     return Ok(StopReason::Cancelled);
                 }
                 calls += 1;
@@ -146,6 +159,7 @@ impl<'a> LocalAgent<'a> {
         )));
         let unified = proposal.diff.as_ref().map(|d| d.unified.clone());
         let can_cover = proposal.kind == Kind::Edit && !proposal.secret;
+        self.check_revoked(frontend);
         let approval = if can_cover && self.conversation.edits_allowed {
             Approval::ForChat
         } else {
@@ -606,6 +620,47 @@ mod tests {
         // A different folder starts over.
         s.conversation
             .set_workspace(Some(&s.scratch.dir.join("ws/src")));
+        assert!(!s.conversation.edits_allowed);
+    }
+
+    #[tokio::test]
+    async fn allowing_edits_can_be_withdrawn_during_the_turn() {
+        let mut s = setup(
+            "loop-revoke",
+            vec![
+                calls(&[("c1", "write_file", json!({"path": "a.txt", "content": "a"}))]),
+                calls(&[("c2", "write_file", json!({"path": "b.txt", "content": "b"}))]),
+                says("Done."),
+            ],
+        )
+        .await;
+        let (frontend, mut controls) = connect();
+        let mut agent = LocalAgent::new(&s.client, &mut s.conversation, "qwen3", false);
+        let drive = async {
+            let mut asked = Vec::new();
+            while let Some(update) = controls.next().await {
+                match update {
+                    Update::Permission(r) => {
+                        let first = r.call_id == "c1";
+                        asked.push(r.call_id.clone());
+                        r.answer(if first {
+                            Decision::AllowForChat
+                        } else {
+                            Decision::Decline { reason: None }
+                        });
+                    }
+                    // Withdrawn as soon as the first change is done.
+                    Update::ToolCallDone(r) if r.id == "c1" => controls.revoke_edits(),
+                    _ => {}
+                }
+            }
+            asked
+        };
+        let (result, asked) = tokio::join!(agent.prompt("Write", frontend), drive);
+        assert_eq!(result.unwrap(), StopReason::EndTurn);
+        // b.txt was asked about again, and the chat no longer allows edits.
+        assert_eq!(asked, ["c1", "c2"]);
+        assert!(!s.scratch.dir.join("ws/b.txt").exists());
         assert!(!s.conversation.edits_allowed);
     }
 

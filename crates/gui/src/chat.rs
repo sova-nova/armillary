@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use armillary_core::agent::tools::Kind;
 use armillary_core::agent::workspace::Workspace;
 use armillary_core::agent::{
-    self, Agent, CallInfo, Decision, INSTRUCTIONS, LocalAgent, STEP_LIMIT, StopReason, Update,
+    self, Agent, CallInfo, Decision, INSTRUCTIONS, LocalAgent, PermissionRequest, STEP_LIMIT,
+    StopReason, Update,
 };
 use armillary_core::chat::{
     self, Answer, Approval, ChatSettings, ContextFacts, Conversation, ConversationStore, JsonStore,
@@ -107,6 +108,19 @@ pub mod qobject {
         /// them off with an empty path.
         #[qinvokable]
         fn set_workspace(self: Pin<&mut Self>, path: &QString);
+        /// Answers the change waiting for approval: run it once.
+        #[qinvokable]
+        fn allow(self: Pin<&mut Self>, call_id: &QString);
+        /// Runs it, and every later edit in this chat's folder without
+        /// asking, until revoked or the chat is closed.
+        #[qinvokable]
+        fn allow_for_chat(self: Pin<&mut Self>, call_id: &QString);
+        /// Declines it; a reason, if given, is passed on to the model.
+        #[qinvokable]
+        fn decline(self: Pin<&mut Self>, call_id: &QString, reason: &QString);
+        /// Withdraws "allow edits for this chat", also during a turn.
+        #[qinvokable]
+        fn revoke_edits(self: Pin<&mut Self>);
         /// Gives the open chat its own context, in tokens; 0 goes back to
         /// the model's default. Takes effect on the next message.
         #[qinvokable]
@@ -187,6 +201,8 @@ enum Command {
     SetModel(String),
     SetThink(bool),
     SetWorkspace(Option<PathBuf>),
+    Decide(String, Decision),
+    RevokeEdits,
     SetContext(Option<u64>),
     Rename(String, String),
     Remove(String),
@@ -242,6 +258,23 @@ impl qobject::Chat {
     }
     pub fn set_think(self: Pin<&mut Self>, think: bool) {
         self.command(Command::SetThink(think));
+    }
+    pub fn allow(self: Pin<&mut Self>, call_id: &QString) {
+        self.command(Command::Decide(call_id.to_string(), Decision::AllowOnce));
+    }
+    pub fn allow_for_chat(self: Pin<&mut Self>, call_id: &QString) {
+        self.command(Command::Decide(call_id.to_string(), Decision::AllowForChat));
+    }
+    pub fn decline(self: Pin<&mut Self>, call_id: &QString, reason: &QString) {
+        let reason = reason.to_string();
+        let reason = (!reason.trim().is_empty()).then_some(reason);
+        self.command(Command::Decide(
+            call_id.to_string(),
+            Decision::Decline { reason },
+        ));
+    }
+    pub fn revoke_edits(self: Pin<&mut Self>) {
+        self.command(Command::RevokeEdits);
     }
     pub fn set_workspace(self: Pin<&mut Self>, path: &QString) {
         let path = path.to_string();
@@ -511,6 +544,12 @@ impl Worker {
                 }
                 self.save_if_started() && self.publish_list() && self.publish_conversation().await
             }
+            // Only meaningful while a turn waits; see `agent_answer`.
+            Command::Decide(..) => true,
+            Command::RevokeEdits => {
+                self.conversation.edits_allowed = false;
+                self.publish_conversation().await
+            }
             Command::SetContext(context) => {
                 self.conversation.context = context;
                 self.save_if_started() && self.publish_conversation().await
@@ -709,8 +748,10 @@ impl Worker {
             .await
             .is_ok_and(|running| running.iter().any(|m| m.name == model));
         let (frontend, mut controls) = agent::connect();
-        let mut live = LiveTurn::new(loading);
+        let mut live = LiveTurn::new(loading, self.conversation.edits_allowed);
         let mut unload = false;
+        // The change waiting for the user, if any: calls run one at a time.
+        let mut waiting: Option<PermissionRequest> = None;
         let result = {
             let mut agent =
                 LocalAgent::new(&client, &mut self.conversation, model.clone(), can_think);
@@ -721,8 +762,22 @@ impl Worker {
             loop {
                 tokio::select! {
                     result = &mut run => break Some(result),
-                    Some(update) = controls.next() => live.apply(update),
+                    Some(update) = controls.next() => {
+                        if let Some(request) = live.apply(update) {
+                            waiting = Some(request);
+                        }
+                    }
                     command = commands.recv() => match command {
+                        Some(Command::Decide(id, decision)) => {
+                            if let Some(request) = waiting.take_if(|r| r.call_id == id) {
+                                live.answered(&id);
+                                request.answer(decision);
+                            }
+                        }
+                        Some(Command::RevokeEdits) => {
+                            controls.revoke_edits();
+                            live.edits_allowed = false;
+                        }
                         Some(Command::Stop) => controls.cancel(),
                         Some(Command::Unload) => {
                             controls.cancel();
@@ -1072,6 +1127,7 @@ fn conversation_json(c: &Conversation) -> Value {
             "display": home_relative(&t.workspace),
         })),
         "instructions": c.tools.is_some().then_some(INSTRUCTIONS),
+        "editsAllowed": c.edits_allowed,
         "messages": messages,
     })
 }
@@ -1140,6 +1196,8 @@ struct LiveTurn {
     started: Instant,
     loading: bool,
     blocks: Vec<Block>,
+    /// "Allow edits for this chat" is on, as far as this turn knows.
+    edits_allowed: bool,
 }
 
 enum Block {
@@ -1154,15 +1212,38 @@ enum Block {
         status: &'static str,
         approval: Option<Approval>,
         output: String,
+        /// Set while the call waits for the user's answer.
+        ask: Option<Ask>,
     },
 }
 
+/// What the approval card offers.
+struct Ask {
+    secret: bool,
+    offer_for_chat: bool,
+}
+
 impl LiveTurn {
-    fn new(loading: bool) -> Self {
+    fn new(loading: bool, edits_allowed: bool) -> Self {
         LiveTurn {
             started: Instant::now(),
             loading,
             blocks: Vec::new(),
+            edits_allowed,
+        }
+    }
+
+    fn call(&mut self, id: &str) -> Option<&mut Block> {
+        self.blocks
+            .iter_mut()
+            .find(|b| matches!(b, Block::Call { info, .. } if info.id == id))
+    }
+
+    /// The user answered: the card stops asking while the call runs.
+    fn answered(&mut self, id: &str) {
+        if let Some(Block::Call { status, ask, .. }) = self.call(id) {
+            *status = "running";
+            *ask = None;
         }
     }
 
@@ -1179,7 +1260,9 @@ impl LiveTurn {
         self.blocks.last_mut().expect("just pushed")
     }
 
-    fn apply(&mut self, update: Update) {
+    /// Takes in an update; a permission request is handed back to be
+    /// kept until the user answers it.
+    fn apply(&mut self, update: Update) -> Option<PermissionRequest> {
         match update {
             Update::Thought(text) => {
                 if let Block::Answer {
@@ -1217,31 +1300,39 @@ impl LiveTurn {
                     status,
                     approval: None,
                     output: String::new(),
+                    ask: None,
                 });
             }
             Update::ToolCallDone(result) => {
-                for block in &mut self.blocks {
-                    if let Block::Call {
-                        info,
-                        status,
-                        approval,
-                        output,
-                    } = block
-                        && info.id == result.id
-                    {
-                        *status = outcome_name(result.outcome);
-                        *approval = Some(result.approval);
-                        *output = result.output.clone();
-                    }
+                if result.approval == Approval::ForChat {
+                    self.edits_allowed = true;
+                }
+                if let Some(Block::Call {
+                    status,
+                    approval,
+                    output,
+                    ask,
+                    ..
+                }) = self.call(&result.id)
+                {
+                    *status = outcome_name(result.outcome);
+                    *approval = Some(result.approval);
+                    *output = result.output;
+                    *ask = None;
                 }
             }
-            // Approving changes comes with the approval cards; until then
-            // the model hears that changes can't be made here.
-            Update::Permission(request) => request.answer(Decision::Decline {
-                reason: Some("Armillary can't approve changes to files yet.".into()),
-            }),
+            Update::Permission(request) => {
+                if let Some(Block::Call { ask, .. }) = self.call(&request.call_id) {
+                    *ask = Some(Ask {
+                        secret: request.secret,
+                        offer_for_chat: request.offer_for_chat,
+                    });
+                }
+                return Some(request);
+            }
             Update::Usage { .. } => {}
         }
+        None
     }
 
     fn json(&self) -> Value {
@@ -1271,6 +1362,7 @@ impl LiveTurn {
                     status,
                     approval,
                     output,
+                    ask,
                 } => {
                     let mut json = call_json(
                         &info.title,
@@ -1282,6 +1374,10 @@ impl LiveTurn {
                         info.diff.as_ref().map(|d| d.unified.as_str()),
                     );
                     json["type"] = "call".into();
+                    json["id"] = info.id.clone().into();
+                    json["ask"] = ask.as_ref().map_or(Value::Null, |a| {
+                        json!({ "secret": a.secret, "offerForChat": a.offer_for_chat })
+                    });
                     json
                 }
             })
@@ -1294,6 +1390,7 @@ impl LiveTurn {
         };
         json!({
             "agent": true,
+            "editsAllowed": self.edits_allowed,
             "loading": self.loading && self.blocks.is_empty(),
             "waiting": waiting,
             "elapsedMs": ms(self.started.elapsed()),
