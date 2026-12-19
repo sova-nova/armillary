@@ -6,6 +6,7 @@ mod chat;
 mod control;
 mod hub;
 mod importer;
+mod library;
 mod live;
 mod planner;
 mod status;

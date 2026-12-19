@@ -4,7 +4,7 @@
 
 `ollama run` gave me a bare `500 Internal Server Error: unable to load model`. The real cause was hidden in the server log: my Ollama was too old to know the model's architecture. Armillary checks for that before you import, and tells you in plain words: *your Ollama is too old for this model, update it*.
 
-> **Status: early.** The command-line import helper works, and so does a KDE desktop app for finding and importing models, tuning, running the server and chatting. Linux only for now; developed on Fedora KDE Plasma with Ollama 0.40.
+> **Status: early.** The command-line import helper works, and so does a KDE desktop app for finding, importing and managing models, tuning, running the server and chatting. Linux only for now; developed on Fedora KDE Plasma with Ollama 0.40.
 
 *An armillary sphere is a medieval instrument of nested rings that models the heavens. Armillary is a frame around your local models: it shows what they are, measures what they need, and keeps them in order.*
 
@@ -241,7 +241,7 @@ The reasoning behind these choices is recorded in [`docs/adr/`](docs/adr).
 
 ## Roadmap
 
-1. **Import helper**: done, on the command line and in the desktop app, which reviews a GGUF file (what it is, whether your Ollama knows it, whether it fits on your GPU) before importing it with progress you can cancel. Models can be found and downloaded from Hugging Face in the app too, checked before the download and verified after it.
+1. **Import helper**: done, on the command line and in the desktop app, which reviews a GGUF file (what it is, whether your Ollama knows it, whether it fits on your GPU) before importing it with progress you can cancel. Models can be found and downloaded from Hugging Face in the app too, checked before the download and verified after it. A Models page lists what is installed, with tuned variants under the model they share weights with, and deletes a model after saying how much space that really frees.
 2. **Resource and tuning dashboard** (done, as a KDE desktop app): loaded models with their GPU/CPU split and memory gauges, a tuning page that shows the estimated memory as you change the context length and saves tuned variants of a model, and a server page that starts `ollama serve` with the settings you pick (flash attention, KV cache type, keep-alive and more) and shows its log.
 3. **Chat and agent front end** (in progress): streaming chat with a stop button, the model's thinking, a context meter that shows when Ollama starts dropping old messages, speed figures, and conversations saved locally (or kept in memory only, per chat). Later: a UI for agent tool calls and approvals.
 4. **Fedora packaging**: COPR and possibly Flatpak.

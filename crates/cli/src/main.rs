@@ -15,7 +15,7 @@ use armillary_core::huggingface::settings::{self as hf_settings, HubSettings};
 use armillary_core::huggingface::{self, Catalog, Hub, Query, RepoId};
 use armillary_core::import::{self, Done, Event, ImportOptions, ImportPlan, Verification};
 use armillary_core::model_info::{ModelInfo, format_parameter_count};
-use armillary_core::models::{self, DeletePlan, Installed, Library, PlanError};
+use armillary_core::models::{self, Installed, Library, PlanError};
 use armillary_core::ollama::{self, Client};
 use clap::{Parser, Subcommand};
 
@@ -414,7 +414,7 @@ fn run_rm(name: &str, yes: bool, host: Option<String>) -> Result<ExitCode, Strin
         }
         Err(e) => return Err(e.to_string()),
     };
-    for line in describe_delete(&plan) {
+    for line in plan.describe() {
         println!("  {line}");
     }
     if !yes
@@ -431,47 +431,6 @@ fn run_rm(name: &str, yes: bool, host: Option<String>) -> Result<ExitCode, Strin
         .map_err(|e| format!("could not delete {}: {e}", plan.name))?;
     println!("{}  Deleted {}.", label(Level::Ok), plan.name);
     Ok(ExitCode::SUCCESS)
-}
-
-/// What deleting a model does, one sentence per line.
-fn describe_delete(plan: &DeletePlan) -> Vec<String> {
-    let mut lines = Vec::new();
-    let others = plan.sharing.join(", ");
-    lines.push(match (plan.exact, plan.sharing.is_empty()) {
-        (true, true) => format!("Frees {:.2} GiB.", gib(plan.frees)),
-        (true, false) if plan.frees < 1 << 20 => {
-            format!(
-                "Frees almost nothing: its weights are also used by {others}, which keeps working."
-            )
-        }
-        (true, false) => format!(
-            "Frees {:.2} GiB. Some of its weights are also used by {others}, which keeps working.",
-            gib(plan.frees)
-        ),
-        (false, _) => format!(
-            "Frees at most {:.2} GiB (the server's files can't be read from here).",
-            gib(plan.frees)
-        ),
-    });
-    if plan.loaded {
-        lines.push("It is loaded in memory; it is unloaded first.".into());
-    }
-    match plan.chats {
-        0 => {}
-        1 => lines.push("1 saved chat used it. The chat stays, but can't go on until the model is installed again.".into()),
-        n => lines.push(format!("{n} saved chats used it. They stay, but can't go on until the model is installed again.")),
-    }
-    lines.push(match &plan.source {
-        Some(file) => format!(
-            "This can't be undone. To get it back, import {} again.",
-            display::path(file)
-        ),
-        None => format!(
-            "This can't be undone. To get it back, import its GGUF again, or `ollama pull {}` if it came from Ollama's library.",
-            plan.name
-        ),
-    });
-    lines
 }
 
 fn run_import(

@@ -208,7 +208,11 @@ Kirigami.Page {
                     model: page.models
                     enabled: !page.chat.busy
                     currentIndex: page.models.indexOf(page.conversation.model ?? "")
-                    displayText: currentIndex < 0 ? "Choose a model" : currentText
+                    // A saved chat whose model was deleted says so.
+                    displayText: currentIndex >= 0 ? currentText
+                        : page.conversation.model && page.models.length > 0
+                            ? page.conversation.model + " (not installed)"
+                        : "Choose a model"
                     onActivated: index => page.chat.setModel(page.models[index])
                 }
                 QQC2.Button {

@@ -46,6 +46,24 @@ Kirigami.ApplicationWindow {
         cache: JSON.parse(server.effective).cacheType ?? "f16"
         parallel: JSON.parse(server.effective).parallel ?? 1
     }
+    ModelLibrary {
+        id: modelLibrary
+    }
+
+    // A deleted model disappears wherever models are listed.
+    Connections {
+        target: modelLibrary
+        function onResultChanged() {
+            const result = JSON.parse(modelLibrary.result)
+            if (result.state !== "done")
+                return
+            chat.refresh()
+            planner.reload()
+            importer.refresh()
+            root.showPassiveNotification("Deleted " + result.name + ".")
+        }
+    }
+
     // Which tab of the Import page was open last.
     property int importTab: 0
 
@@ -136,6 +154,7 @@ Kirigami.ApplicationWindow {
                 chat.refresh()
                 importer.refresh()
                 hubBrowser.refresh()
+                modelLibrary.reload()
             }
         }
     }
@@ -185,6 +204,7 @@ Kirigami.ApplicationWindow {
             if (JSON.parse(importer.progress).state === "done") {
                 chat.refresh()
                 planner.reload()
+                modelLibrary.reload()
             }
         }
     }
@@ -271,6 +291,13 @@ Kirigami.ApplicationWindow {
         chat.setContext(0)
     }
 
+    function showModels() {
+        currentPage = "models"
+        pageStack.clear()
+        pageStack.push(modelsPage, { library: modelLibrary })
+        modelLibrary.reload()
+    }
+
     function showImporter() {
         currentPage = "import"
         pageStack.clear()
@@ -304,6 +331,13 @@ Kirigami.ApplicationWindow {
                 checkable: true
                 checked: root.currentPage === "chat"
                 onTriggered: root.showChat()
+            },
+            Kirigami.Action {
+                text: "Models"
+                icon.name: "folder-library"
+                checkable: true
+                checked: root.currentPage === "models"
+                onTriggered: root.showModels()
             },
             Kirigami.Action {
                 text: "Overview"
@@ -346,6 +380,11 @@ Kirigami.ApplicationWindow {
                 onTriggered: root.showServer()
             }
         ]
+    }
+
+    Component {
+        id: modelsPage
+        ModelsPage {}
     }
 
     Component {

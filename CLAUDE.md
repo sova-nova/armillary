@@ -25,7 +25,7 @@ Build in this order. Each stage should be useful on its own.
    - Check the installed Ollama version, and warn when the architecture may be unsupported (point the user to update instead of a bare 500).
    - Generate the Modelfile, suggest a sensible name (model + size + quant), and run `ollama create`.
    - Check which Ollama server is answering and where its model store is, to catch the systemd vs. manual-server mix-up.
-2. **Resource and tuning dashboard.** Done in the GUI: Overview, Tune (with the memory estimate) and Server pages.
+2. **Resource and tuning dashboard.** Done in the GUI: Overview, Models (installed models grouped by shared weights, delete; CLI `models` and `rm`), Tune (with the memory estimate) and Server pages.
    - Show loaded models and the CPU/GPU split (`ollama ps` / API).
    - Estimate KV cache memory for a given `num_ctx` from model metadata, against available VRAM.
    - Edit Modelfile parameters visually (`num_ctx`, sampling, `num_gpu`, stop tokens, system prompt) and recreate the model.

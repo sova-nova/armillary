@@ -75,6 +75,60 @@ pub struct DeletePlan {
     pub source: Option<PathBuf>,
 }
 
+impl DeletePlan {
+    /// What deleting the model does, one sentence or two per line, for
+    /// the confirmation.
+    pub fn describe(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let others = self.sharing.join(", ");
+        lines.push(match (self.exact, self.sharing.is_empty()) {
+            (true, true) => format!("Frees {} GiB.", gib_text(self.frees)),
+            (true, false) if self.frees < 1 << 20 => {
+                format!(
+                    "Frees almost nothing: its weights are also used by {others}, which keeps working."
+                )
+            }
+            (true, false) => format!(
+                "Frees {} GiB. Some of its weights are also used by {others}, which keeps working.",
+                gib_text(self.frees)
+            ),
+            (false, _) => format!(
+                "Frees at most {} GiB (the server's files can't be read from here).",
+                gib_text(self.frees)
+            ),
+        });
+        if self.loaded {
+            lines.push("It is loaded in memory; it is unloaded first.".into());
+        }
+        match self.chats {
+            0 => {}
+            1 => lines.push(
+                "1 saved chat used it. It stays; to go on with it, choose another model in it."
+                    .into(),
+            ),
+            n => lines.push(format!(
+                "{n} saved chats used it. They stay; to go on with one, choose another model in it."
+            )),
+        }
+        lines.push(match &self.source {
+            Some(file) => format!(
+                "This can't be undone. To get it back, import {} again.",
+                crate::display::path(file)
+            ),
+            None => format!(
+                "This can't be undone. To get it back, import its GGUF again, or with \"ollama pull {}\" if it came from Ollama's library.",
+                self.name
+            ),
+        });
+        lines
+    }
+}
+
+/// Bytes as GiB with two decimals.
+fn gib_text(bytes: u64) -> String {
+    format!("{:.2}", bytes as f64 / (1u64 << 30) as f64)
+}
+
 impl Library {
     pub fn models(&self) -> impl Iterator<Item = &Installed> {
         self.groups.iter().flat_map(|g| g.models.iter())
