@@ -5,12 +5,17 @@
 //! runs the import's own checks on it, so you see the architecture, your
 //! Ollama's support and the memory estimate before fetching gigabytes.
 //!
+//! Downloading runs there too, in the background, one at a time; it
+//! carries on while the page is closed, and cancelling it keeps the
+//! partial file for later (see `huggingface::download`).
+//!
 //! Searching, opening a repo and reviewing each run as a task on one
 //! worker thread. A newer request of the same kind aborts the older one,
 //! so clicking through quants doesn't queue up header downloads, and each
 //! result carries a generation number so a late answer never overwrites a
 //! newer one.
 
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 use armillary_core::arch_support::ArchSupport;
@@ -18,7 +23,7 @@ use armillary_core::display;
 use armillary_core::estimate::{self, CacheType, Fit};
 use armillary_core::hardware;
 use armillary_core::huggingface::catalog::rough_fit;
-use armillary_core::huggingface::download::Download;
+use armillary_core::huggingface::download::{self as hf_download, Download, DownloadError};
 use armillary_core::huggingface::remote::HeaderError;
 use armillary_core::huggingface::settings::{self as hub_settings, HubSettings};
 use armillary_core::huggingface::{
@@ -69,6 +74,18 @@ pub mod qobject {
         /// estimate. Set by QML.
         #[qproperty(QString, cache)]
         #[qproperty(i32, parallel)]
+        /// The download: `{}` before one starts, then `{state:
+        /// "downloading", repo, label, stage, file, done, total, allDone,
+        /// allTotal}`, and finally `{state: "done", repo, label, model,
+        /// projector}`, `{state: "error", message, changed}` or
+        /// `{state: "cancelled"}`.
+        #[qproperty(QString, download)]
+        #[qproperty(bool, downloading)]
+        /// Unfinished downloads in the download folder: `[{repo, path,
+        /// done, size, part}]`.
+        #[qproperty(QString, unfinished)]
+        /// The download folder, as shown (`~/Models`).
+        #[qproperty(QString, folder)]
         type HubBrowser = super::HubBrowserRust;
 
         /// Searches, or opens the repo when the text is a link or
@@ -91,6 +108,28 @@ pub mod qobject {
         /// Reviews again, for when the server changed.
         #[qinvokable]
         fn refresh(self: Pin<&mut Self>);
+        /// Downloads the chosen quant (and image input) in the background.
+        #[qinvokable]
+        fn start_download(self: Pin<&mut Self>);
+        /// Stops the download; what arrived so far is kept to resume.
+        #[qinvokable]
+        fn cancel_download(self: Pin<&mut Self>);
+        /// After "changed on Hugging Face": deletes the stale partial file
+        /// and downloads again.
+        #[qinvokable]
+        fn restart_download(self: Pin<&mut Self>);
+        /// Opens the repo of an unfinished download with its quant chosen.
+        #[qinvokable]
+        fn resume(self: Pin<&mut Self>, part: &QString);
+        /// Deletes an unfinished download.
+        #[qinvokable]
+        fn discard(self: Pin<&mut Self>, part: &QString);
+        /// Looks for unfinished downloads again.
+        #[qinvokable]
+        fn refresh_unfinished(self: Pin<&mut Self>);
+        /// Downloads go here from now on (a local path); saved.
+        #[qinvokable]
+        fn set_download_folder(self: Pin<&mut Self>, path: &QString);
     }
 
     impl cxx_qt::Threading for HubBrowser {}
@@ -108,6 +147,10 @@ pub struct HubBrowserRust {
     projector: QString,
     cache: QString,
     parallel: i32,
+    download: QString,
+    downloading: bool,
+    unfinished: QString,
+    folder: QString,
     state: State,
     commands: Option<UnboundedSender<Command>>,
 }
@@ -125,6 +168,10 @@ impl Default for HubBrowserRust {
             projector: QString::default(),
             cache: QString::from("f16"),
             parallel: 1,
+            download: QString::from("{}"),
+            downloading: false,
+            unfinished: QString::from("[]"),
+            folder: QString::default(),
             state: State::default(),
             commands: None,
         }
@@ -142,6 +189,12 @@ struct State {
     search_generation: u64,
     repo_generation: u64,
     review_generation: u64,
+    /// The download folder (`~/Models` unless changed).
+    root: Option<PathBuf>,
+    /// The last download, to start it again after "changed".
+    last_download: Option<DownloadRequest>,
+    /// The partial file that changed on the Hub, to discard on restart.
+    changed_part: Option<PathBuf>,
 }
 
 struct Opened {
@@ -164,6 +217,15 @@ enum Command {
         generation: u64,
         request: ReviewRequest,
     },
+    Download(DownloadRequest),
+    CancelDownload,
+}
+
+#[derive(Clone)]
+struct DownloadRequest {
+    job: Download,
+    label: String,
+    with_projector: bool,
 }
 
 #[derive(Clone)]
@@ -174,6 +236,7 @@ struct ReviewRequest {
     projector: Option<Projector>,
     cache: CacheType,
     parallel: u64,
+    root: Option<PathBuf>,
 }
 
 impl qobject::HubBrowser {
@@ -272,12 +335,23 @@ impl qobject::HubBrowser {
     fn show_repo(mut self: Pin<&mut Self>, repo: Repo, wanted: Option<String>, free: (u64, u64)) {
         let catalog = repo.catalog();
         let recommended = catalog.recommended(free.0, free.1).map(|q| q.label.clone());
+        // `wanted` is a quant's label, or the path of a file being resumed.
+        let wanted = wanted.as_deref();
         let quant = wanted
-            .and_then(|w| catalog.quant(&w).map(|q| q.label.clone()))
+            .and_then(|w| {
+                catalog.quant(w).or_else(|| {
+                    catalog
+                        .quants
+                        .iter()
+                        .find(|q| q.files.iter().any(|f| f.path == w))
+                })
+            })
+            .map(|q| q.label.clone())
             .or_else(|| recommended.clone())
             .unwrap_or_default();
-        let projector = catalog
-            .default_projector()
+        let projector = wanted
+            .and_then(|w| catalog.projectors.iter().find(|p| p.file.path == w))
+            .or_else(|| catalog.default_projector())
             .map(|p| p.label.clone())
             .unwrap_or_default();
         let json = repo_json(&repo, &catalog, recommended, free);
@@ -330,7 +404,143 @@ impl qobject::HubBrowser {
             projector,
             cache: CacheType::parse(&self.cache().to_string()).unwrap_or(CacheType::F16),
             parallel: u64::try_from(*self.parallel()).unwrap_or(1).max(1),
+            root: self.rust().state.root.clone(),
         })
+    }
+
+    pub fn start_download(mut self: Pin<&mut Self>) {
+        if *self.downloading() {
+            return;
+        }
+        let Some(review) = self.as_ref().review_request() else {
+            return;
+        };
+        let Some(root) = review.root.clone() else {
+            let error = json!({ "state": "error", "message": "Choose a download folder first" });
+            self.as_mut()
+                .set_download(QString::from(&error.to_string()));
+            return;
+        };
+        let mut files = review.quant.files.clone();
+        files.extend(review.projector.iter().map(|p| p.file.clone()));
+        let request = DownloadRequest {
+            job: Download {
+                repo: review.repo,
+                commit: review.commit,
+                files,
+                root,
+            },
+            label: review.quant.label,
+            with_projector: review.projector.is_some(),
+        };
+        self.as_mut().begin(request);
+    }
+
+    fn begin(mut self: Pin<&mut Self>, request: DownloadRequest) {
+        let starting = json!({
+            "state": "downloading",
+            "repo": request.job.repo.to_string(),
+            "label": request.label,
+            "stage": "starting",
+        });
+        self.as_mut()
+            .set_download(QString::from(&starting.to_string()));
+        self.as_mut().set_downloading(true);
+        self.as_mut().rust_mut().get_mut().state.last_download = Some(request.clone());
+        self.send(Command::Download(request));
+    }
+
+    pub fn cancel_download(self: Pin<&mut Self>) {
+        if *self.downloading() {
+            self.send(Command::CancelDownload);
+        }
+    }
+
+    pub fn restart_download(mut self: Pin<&mut Self>) {
+        if *self.downloading() {
+            return;
+        }
+        let state = &mut self.as_mut().rust_mut().get_mut().state;
+        let (Some(part), Some(request)) = (state.changed_part.take(), state.last_download.clone())
+        else {
+            return;
+        };
+        // Only a partial file inside the download folder.
+        if part.extension().is_some_and(|e| e == "part")
+            && request.job.root.as_path() != Path::new("")
+            && part.starts_with(&request.job.root)
+        {
+            let _ = std::fs::remove_file(&part);
+        }
+        self.begin(request);
+    }
+
+    pub fn resume(self: Pin<&mut Self>, part: &QString) {
+        let part = PathBuf::from(part.to_string());
+        let Some(item) = self.as_ref().find_unfinished(&part) else {
+            return;
+        };
+        self.open(item.repo, Some(item.path));
+    }
+
+    pub fn discard(mut self: Pin<&mut Self>, part: &QString) {
+        let part = PathBuf::from(part.to_string());
+        if let Some(item) = self.as_ref().find_unfinished(&part) {
+            let _ = hf_download::discard(&item);
+        }
+        self.as_mut().refresh_unfinished();
+        self.request_review();
+    }
+
+    /// Only parts the scan found, so QML can't name an arbitrary file.
+    fn find_unfinished(self: Pin<&Self>, part: &Path) -> Option<hf_download::Unfinished> {
+        let root = self.rust().state.root.as_deref()?;
+        hf_download::unfinished(root)
+            .into_iter()
+            .find(|u| u.part == part)
+    }
+
+    pub fn refresh_unfinished(mut self: Pin<&mut Self>) {
+        let items: Vec<Value> = match &self.rust().state.root {
+            // The download being written right now isn't "unfinished".
+            Some(root) if !*self.downloading() => hf_download::unfinished(root)
+                .into_iter()
+                .map(|u| {
+                    json!({
+                        "repo": u.repo.to_string(),
+                        "path": u.path,
+                        "done": u.done,
+                        "size": u.size,
+                        "part": u.part.display().to_string(),
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.as_mut()
+            .set_unfinished(QString::from(&Value::from(items).to_string()));
+    }
+
+    pub fn set_download_folder(mut self: Pin<&mut Self>, path: &QString) {
+        let path = PathBuf::from(path.to_string());
+        if !path.is_absolute() {
+            return;
+        }
+        let settings = HubSettings {
+            download_dir: Some(path.clone()),
+        };
+        if let Some(config) = hub_settings::config_path()
+            && let Err(e) = settings.save(&config)
+        {
+            let error = json!({ "state": "error", "message": e });
+            self.as_mut()
+                .set_download(QString::from(&error.to_string()));
+        }
+        self.as_mut().rust_mut().get_mut().state.root = Some(path.clone());
+        self.as_mut()
+            .set_folder(QString::from(&display::path(&path)));
+        self.as_mut().refresh_unfinished();
+        self.request_review();
     }
 
     fn send(&self, command: Command) {
@@ -344,6 +554,16 @@ impl cxx_qt::Initialize for qobject::HubBrowser {
     fn initialize(mut self: Pin<&mut Self>) {
         let (sender, receiver) = mpsc::unbounded_channel();
         self.as_mut().rust_mut().get_mut().commands = Some(sender);
+        let root = hub_settings::config_path()
+            .and_then(|path| HubSettings::load(&path).ok())
+            .unwrap_or_default()
+            .download_dir();
+        if let Some(root) = &root {
+            self.as_mut()
+                .set_folder(QString::from(&display::path(root)));
+        }
+        self.as_mut().rust_mut().get_mut().state.root = root;
+        self.as_mut().refresh_unfinished();
         // A different cache type or parallel count changes the estimate.
         self.as_mut()
             .on_cache_changed(|b| b.request_review())
@@ -381,6 +601,7 @@ fn worker(qt_thread: CxxQtThread<qobject::HubBrowser>, mut commands: UnboundedRe
         let mut search: Option<JoinHandle<()>> = None;
         let mut open: Option<JoinHandle<()>> = None;
         let mut review: Option<JoinHandle<()>> = None;
+        let mut download: Option<JoinHandle<()>> = None;
         // A newer request replaces the running one of its kind.
         let replace = |slot: &mut Option<JoinHandle<()>>, task: JoinHandle<()>| {
             if let Some(old) = slot.replace(task) {
@@ -413,6 +634,20 @@ fn worker(qt_thread: CxxQtThread<qobject::HubBrowser>, mut commands: UnboundedRe
                     &mut review,
                     tokio::spawn(run_review(hub, client, qt_thread, generation, request)),
                 ),
+                // One at a time: QML only starts one while none runs.
+                Command::Download(request) => {
+                    download = Some(tokio::spawn(run_download(hub, qt_thread, request)));
+                }
+                Command::CancelDownload => {
+                    // A download that just finished has reported "done".
+                    if let Some(task) = download.take().filter(|t| !t.is_finished()) {
+                        // Dropping the download stops it; the partial
+                        // file stays for next time.
+                        task.abort();
+                        let _ = task.await;
+                        finish_download(&qt_thread, json!({ "state": "cancelled" }), None);
+                    }
+                }
             }
         }
     });
@@ -506,6 +741,93 @@ async fn run_review(
     });
 }
 
+async fn run_download(
+    hub: Hub,
+    qt_thread: CxxQtThread<qobject::HubBrowser>,
+    request: DownloadRequest,
+) {
+    let repo = request.job.repo.to_string();
+    let report = {
+        let qt_thread = qt_thread.clone();
+        let (repo, label) = (repo.clone(), request.label.clone());
+        move |event: hf_download::Event| {
+            let progress = match event {
+                hf_download::Event::Checking { file, done, total } => json!({
+                    "stage": "checking", "file": file, "done": done, "total": total,
+                }),
+                hf_download::Event::Downloading {
+                    file,
+                    done,
+                    total,
+                    all_done,
+                    all_total,
+                } => json!({
+                    "stage": "downloading", "file": file, "done": done, "total": total,
+                    "allDone": all_done, "allTotal": all_total,
+                }),
+                // The next file's progress follows.
+                hf_download::Event::Finished { .. } => return,
+            };
+            let mut progress = progress;
+            progress["state"] = json!("downloading");
+            progress["repo"] = json!(repo);
+            progress["label"] = json!(label);
+            let text = progress.to_string();
+            let _ = qt_thread.queue(move |mut b| {
+                // A cancel already reported doesn't get overwritten.
+                if *b.downloading() {
+                    b.as_mut().set_download(QString::from(&text));
+                }
+            });
+        }
+    };
+    let (result, changed_part) = match hf_download::download(&hub, &request.job, &report).await {
+        Ok(paths) => {
+            let model = paths.first().map(|p| p.display().to_string());
+            let projector = request
+                .with_projector
+                .then(|| paths.last().map(|p| p.display().to_string()))
+                .flatten();
+            (
+                json!({
+                    "state": "done",
+                    "repo": repo,
+                    "label": request.label,
+                    "model": model,
+                    "projector": projector,
+                }),
+                None,
+            )
+        }
+        Err(DownloadError::Changed { file, part }) => (
+            json!({
+                "state": "error",
+                "changed": true,
+                "message": format!("{file} changed on Hugging Face since this download started, so the part already downloaded can't be used."),
+            }),
+            Some(part),
+        ),
+        Err(e) => (json!({ "state": "error", "message": e.to_string() }), None),
+    };
+    finish_download(&qt_thread, result, changed_part);
+}
+
+fn finish_download(
+    qt_thread: &CxxQtThread<qobject::HubBrowser>,
+    result: Value,
+    changed_part: Option<PathBuf>,
+) {
+    let text = result.to_string();
+    let _ = qt_thread.queue(move |mut b| {
+        b.as_mut().rust_mut().get_mut().state.changed_part = changed_part;
+        b.as_mut().set_download(QString::from(&text));
+        b.as_mut().set_downloading(false);
+        b.as_mut().refresh_unfinished();
+        // What is left to download changed.
+        b.request_review();
+    });
+}
+
 /// Reads the quant's header from the Hub and reviews it like a local file.
 async fn review(hub: &Hub, client: &Client, request: &ReviewRequest) -> Value {
     let first = &request.quant.files[0];
@@ -553,11 +875,7 @@ async fn review(hub: &Hub, client: &Client, request: &ReviewRequest) -> Value {
 
 /// Where the files would go, what is left to fetch and the free space.
 fn destination(request: &ReviewRequest) -> Value {
-    let root = hub_settings::config_path()
-        .and_then(|path| HubSettings::load(&path).ok())
-        .unwrap_or_default()
-        .download_dir();
-    let Some(root) = root else {
+    let Some(root) = request.root.clone() else {
         return Value::Null;
     };
     let mut files = request.quant.files.clone();
@@ -571,6 +889,7 @@ fn destination(request: &ReviewRequest) -> Value {
     json!({
         "folder": display::path(&job.folder()),
         "remaining": job.remaining(),
+        "total": job.files.iter().map(|f| f.size).sum::<u64>(),
         "free": job.free_space(),
     })
 }

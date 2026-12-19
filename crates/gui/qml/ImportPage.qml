@@ -134,7 +134,8 @@ Kirigami.ScrollablePage {
                     if (p.state === "cancelled") return "Import cancelled. Nothing was added to Ollama."
                     if (p.state === "error") return "The import failed: " + p.message
                     if (p.state !== "done") return ""
-                    const copied = p.copied > 0 ? " " + page.gib(p.copied) + " was copied." : " No disk space was used."
+                    const copied = (p.copied > 0 ? " " + page.gib(p.copied) + " was copied." : " No disk space was used.")
+                    + (p.deleted > 0 ? " The downloaded files were deleted (" + page.gib(p.deleted) + ")." : "")
                     return p.verification === "loaded" ? "Imported " + p.name + ". It loads and runs." + copied
                         : p.verification === "failed" ? "Imported " + p.name + ", but it doesn't load: " + p.message
                         : "Imported " + p.name + "." + copied
@@ -457,6 +458,18 @@ Kirigami.ScrollablePage {
                         : page.r.space.needed > 0
                             ? "Up to " + page.gib(page.r.space.needed) + " may be copied; " + page.gib(page.r.space.free) + " is free."
                             : "No copy needed: the store shares the file's data. " + page.gib(page.r.space.free) + " is free."
+                }
+                QQC2.CheckBox {
+                    visible: !!page.r.downloaded
+                    text: "Delete the downloaded files after importing"
+                    checked: !!page.r.deleteAfter
+                    onToggled: page.importer.setDeleteAfter(checked)
+                }
+                Hint {
+                    visible: !!page.r.downloaded
+                    text: (page.r.space?.needed ?? 0) > 0
+                        ? "Ollama keeps its own copy, so the download is only worth keeping if you want the GGUF file for something else. Kept anyway if the model doesn't load."
+                        : "Ollama shares the data with the download, so keeping it costs no space. Deleting it is safe too."
                 }
                 Hint {
                     visible: (page.r.notes ?? []).length > 0

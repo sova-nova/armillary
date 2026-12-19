@@ -19,7 +19,7 @@ The owner wants a nicer front end for local models than `ollama run` in a termin
 
 Build in this order. Each stage should be useful on its own.
 
-1. **GGUF import helper.** Done: CLI `inspect`, `doctor` and `import`, and the GUI Import page (review a file, then import with progress and cancel).
+1. **GGUF import helper.** Done: CLI `inspect`, `doctor`, `import`, `search` and `download`, and the GUI Import page with two tabs: a local file (review, then import with progress and cancel) and Hugging Face (search, choose a quant, review it from its remote header, resumable verified download, then the file review).
    - Read GGUF metadata: architecture, parameter size, quant/file type, trained context length, whether a chat template is embedded.
    - Detect split files and multimodal models that need an `mmproj` file.
    - Check the installed Ollama version, and warn when the architecture may be unsupported (point the user to update instead of a bare 500).
@@ -35,7 +35,7 @@ Build in this order. Each stage should be useful on its own.
    - Later: the UI for the owner's own agent loop, showing tool calls, approval prompts, and a context-usage meter.
 4. **Fedora packaging** (later): RPM spec or COPR repo, and possibly a Flatpak.
 
-Next, before more chat work: find and download GGUFs from Hugging Face inside the app (problem 1 above), feeding the Import page.
+Finding and downloading GGUFs from Hugging Face is done (`crates/core/src/huggingface/`: public repos only, no login yet). Next: back to chat and the agent-loop UI, unless the owner picks something else.
 
 ## Tech direction
 

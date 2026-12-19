@@ -49,6 +49,29 @@ Kirigami.ApplicationWindow {
     // Which tab of the Import page was open last.
     property int importTab: 0
 
+    // A finished download goes to the file review, unless an import is
+    // running; then the Hugging Face tab offers it once that is done.
+    Connections {
+        target: hubBrowser
+        function onDownloadChanged() {
+            if (JSON.parse(hubBrowser.download).state === "done" && !importer.importing)
+                root.reviewDownload()
+        }
+    }
+
+    function reviewDownload() {
+        const d = JSON.parse(hubBrowser.download)
+        if (d.state !== "done" || importer.importing)
+            return
+        importer.chooseDownloaded(d.model, d.projector ?? "")
+        importTab = 0
+        if (currentPage === "import")
+            pageStack.currentItem.tab = 0
+        else
+            showPassiveNotification("Downloaded " + d.label + ". Review it to import it.", "long",
+                                    "Review", () => root.showImporter())
+    }
+
     ServerControl {
         id: server
     }
@@ -72,11 +95,18 @@ Kirigami.ApplicationWindow {
     property bool unsavedConfirmed: false
     // So is an import in progress.
     property bool importConfirmed: false
+    // A download stops on quit (and resumes next time).
+    property bool downloadConfirmed: false
 
     onClosing: close => {
         if (importer.importing && !importConfirmed) {
             close.accepted = false
             importDialog.open()
+            return
+        }
+        if (hubBrowser.downloading && !downloadConfirmed) {
+            close.accepted = false
+            downloadDialog.open()
             return
         }
         if (chat.unsavedCount > 0 && !unsavedConfirmed) {
@@ -123,6 +153,25 @@ Kirigami.ApplicationWindow {
                     importDialog.close()
                     importer.cancel()
                     root.importConfirmed = true
+                    root.close()
+                }
+            }
+        ]
+    }
+
+    Kirigami.PromptDialog {
+        id: downloadDialog
+        title: "Quit and stop the download?"
+        subtitle: "What has arrived so far is kept. Download the model again later and it carries on from there."
+        standardButtons: Kirigami.Dialog.Cancel
+        customFooterActions: [
+            Kirigami.Action {
+                text: "Quit"
+                icon.name: "application-exit"
+                onTriggered: {
+                    downloadDialog.close()
+                    hubBrowser.cancelDownload()
+                    root.downloadConfirmed = true
                     root.close()
                 }
             }
@@ -265,12 +314,19 @@ Kirigami.ApplicationWindow {
             },
             Kirigami.Action {
                 readonly property var progress: JSON.parse(importer.progress)
-                // Shows how far an import has got, wherever you are.
-                text: !importer.importing ? "Import a model"
-                    : progress.total > 0 && ["hashing", "uploading"].includes(progress.stage)
-                        ? "Importing… " + Math.floor(progress.done * 100 / progress.total) + "%"
-                        : "Importing…"
-                icon.name: importer.importing ? "view-refresh" : "document-import"
+                readonly property var download: JSON.parse(hubBrowser.download)
+                // Shows how far an import or a download has got, wherever
+                // you are. An import is the one waiting on you.
+                text: importer.importing
+                        ? (progress.total > 0 && ["hashing", "uploading"].includes(progress.stage)
+                            ? "Importing… " + Math.floor(progress.done * 100 / progress.total) + "%"
+                            : "Importing…")
+                    : hubBrowser.downloading
+                        ? (download.allTotal > 0
+                            ? "Downloading… " + Math.floor(download.allDone * 100 / download.allTotal) + "%"
+                            : "Downloading…")
+                    : "Import a model"
+                icon.name: importer.importing ? "view-refresh" : hubBrowser.downloading ? "download" : "document-import"
                 checkable: true
                 checked: root.currentPage === "import"
                 onTriggered: root.showImporter()

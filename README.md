@@ -4,12 +4,13 @@
 
 `ollama run` gave me a bare `500 Internal Server Error: unable to load model`. The real cause was hidden in the server log: my Ollama was too old to know the model's architecture. Armillary checks for that before you import, and tells you in plain words: *your Ollama is too old for this model, update it*.
 
-> **Status: early.** The command-line import helper works, and so does a KDE desktop app for importing, tuning, running the server and chatting. Linux only for now; developed on Fedora KDE Plasma with Ollama 0.40.
+> **Status: early.** The command-line import helper works, and so does a KDE desktop app for finding and importing models, tuning, running the server and chatting. Linux only for now; developed on Fedora KDE Plasma with Ollama 0.40.
 
 *An armillary sphere is a medieval instrument of nested rings that models the heavens. Armillary is a frame around your local models: it shows what they are, measures what they need, and keeps them in order.*
 
 ## What it does
 
+- **`search`** and **`download`** find GGUF models on Hugging Face and show only the files you need: one entry per quant (split files grouped), the matching image input file, and a rough "fits on your GPU" badge. Before downloading, it reads the model's header straight from Hugging Face to check your Ollama supports it and that it fits; downloads resume after an interruption and are verified against Hugging Face's checksums.
 - **`inspect`** reads a GGUF file's header and shows what's inside (architecture, real parameter count, quantization, context length, chat template, split parts, vision projector) in milliseconds, without loading the model.
 - **`doctor`** tells you which Ollama server is answering, who runs it (your own `ollama serve`, the systemd service or another user), where its models are stored, and points out mix-ups, such as models sitting in a store the running server can't see.
 - **`estimate`** works out how much memory an installed model needs at a given context length and KV cache type, layer by layer as llama.cpp allocates it, and tells you whether it fits on your GPU or will spill onto the CPU.
@@ -219,7 +220,7 @@ The reasoning behind these choices is recorded in [`docs/adr/`](docs/adr).
 
 ## Roadmap
 
-1. **Import helper**: done, on the command line and in the desktop app, which reviews a GGUF file (what it is, whether your Ollama knows it, whether it fits on your GPU) before importing it with progress you can cancel.
+1. **Import helper**: done, on the command line and in the desktop app, which reviews a GGUF file (what it is, whether your Ollama knows it, whether it fits on your GPU) before importing it with progress you can cancel. Models can be found and downloaded from Hugging Face in the app too, checked before the download and verified after it.
 2. **Resource and tuning dashboard** (done, as a KDE desktop app): loaded models with their GPU/CPU split and memory gauges, a tuning page that shows the estimated memory as you change the context length and saves tuned variants of a model, and a server page that starts `ollama serve` with the settings you pick (flash attention, KV cache type, keep-alive and more) and shows its log.
 3. **Chat and agent front end** (in progress): streaming chat with a stop button, the model's thinking, a context meter that shows when Ollama starts dropping old messages, speed figures, and conversations saved locally (or kept in memory only, per chat). Later: a UI for agent tool calls and approvals.
 4. **Fedora packaging**: COPR and possibly Flatpak.

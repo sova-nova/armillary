@@ -49,7 +49,7 @@ pub mod qobject {
         /// The import: `{}` before one starts, then
         /// `{state: "importing", stage, file, done, total, cancellable,
         /// name}`, and finally `{state: "done", name, verification,
-        /// message, copied}`, `{state: "error", message}` or
+        /// message, copied, deleted}`, `{state: "error", message}` or
         /// `{state: "cancelled"}`.
         #[qproperty(QString, progress)]
         #[qproperty(bool, importing)]
@@ -63,6 +63,14 @@ pub mod qobject {
         /// page. A new file starts with the suggested name and no projector.
         #[qinvokable]
         fn choose(self: Pin<&mut Self>, path: &QString);
+        /// Reviews a model just downloaded from Hugging Face, with its
+        /// image input (empty for none). Offers to delete the download
+        /// once it is imported.
+        #[qinvokable]
+        fn choose_downloaded(self: Pin<&mut Self>, path: &QString, projector: &QString);
+        /// Delete a downloaded model's files after importing it.
+        #[qinvokable]
+        fn set_delete_after(self: Pin<&mut Self>, enabled: bool);
         /// The name to import as; empty means the suggested one.
         #[qinvokable]
         fn set_name(self: Pin<&mut Self>, name: &QString);
@@ -131,8 +139,25 @@ struct Inputs {
     projector: Option<PathBuf>,
     replace: bool,
     hardlinks: bool,
+    /// The file came from a download in the Hugging Face tab.
+    downloaded: bool,
+    /// Delete the downloaded files after importing; `None` means the
+    /// default, see [`delete_after`].
+    delete_after: Option<bool>,
     cache: Option<CacheType>,
     parallel: u64,
+}
+
+/// Whether to delete a downloaded model once imported: as chosen, or by
+/// default only when the import copies it, since then the download is a
+/// second full copy. With a reflink or hardlink keeping it costs nothing.
+fn delete_after(inputs: &Inputs, plan: &ImportPlan) -> bool {
+    inputs.downloaded
+        && inputs.delete_after.unwrap_or_else(|| {
+            plan.files
+                .iter()
+                .any(|f| matches!(f.method, Method::Upload | Method::ReflinkOrUpload))
+        })
 }
 
 fn non_empty(text: &QString) -> Option<String> {
@@ -155,6 +180,25 @@ impl qobject::Importer {
             hardlinks: inputs.hardlinks,
             ..Inputs::default()
         };
+        self.request();
+    }
+    pub fn choose_downloaded(mut self: Pin<&mut Self>, path: &QString, projector: &QString) {
+        if *self.importing() {
+            return;
+        }
+        self.as_mut().set_progress(QString::from("{}"));
+        let inputs = &mut self.as_mut().rust_mut().get_mut().inputs;
+        *inputs = Inputs {
+            path: non_empty(path).map(PathBuf::from),
+            projector: non_empty(projector).map(PathBuf::from),
+            downloaded: true,
+            hardlinks: inputs.hardlinks,
+            ..Inputs::default()
+        };
+        self.request();
+    }
+    pub fn set_delete_after(mut self: Pin<&mut Self>, enabled: bool) {
+        self.as_mut().rust_mut().get_mut().inputs.delete_after = Some(enabled);
         self.request();
     }
     pub fn set_name(mut self: Pin<&mut Self>, name: &QString) {
@@ -432,6 +476,17 @@ async fn run_import(
         Some(Ok(outcome)) => {
             // The page starts over, so a review of this file is stale.
             *pending = None;
+            // Ollama has its own copy (or shares the data), so the
+            // download can go. Kept if the model doesn't load, to look
+            // into it.
+            let loads = !matches!(outcome.verification, Verification::Failed(_));
+            let deleted = (delete_after(inputs, &plan) && loads).then(|| {
+                plan.files
+                    .iter()
+                    .filter(|f| std::fs::remove_file(&f.path).is_ok())
+                    .map(|f| f.size)
+                    .sum::<u64>()
+            });
             let (verification, message) = match outcome.verification {
                 Verification::Loaded => ("loaded", None),
                 Verification::Skipped => ("skipped", None),
@@ -443,6 +498,7 @@ async fn run_import(
                 "verification": verification,
                 "message": message,
                 "copied": outcome.copied_bytes,
+                "deleted": deleted,
             })
         }
     };
@@ -544,6 +600,8 @@ fn review_json(
         "nameTaken": plan.name_taken,
         "replace": inputs.replace,
         "hardlinks": inputs.hardlinks,
+        "downloaded": inputs.downloaded,
+        "deleteAfter": delete_after(inputs, plan),
         "projector": inputs.projector.as_ref().map(|p| p.display().to_string()),
         "projectorNearby": plan.projector_nearby.as_ref().map(|p| p.display().to_string()),
         "model": {
