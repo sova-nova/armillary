@@ -56,6 +56,22 @@ Kirigami.Page {
     // A server should answer; until then the server banner speaks.
     readonly property bool serverUp: server.state === "running" || server.state === "external"
 
+    // The live turn's blocks, by position. Updates arrive many times a
+    // second as whole new lists; keeping one entry per block (instead of
+    // handing the list to the Repeater) keeps each card alive between
+    // updates, so nothing is rebuilt, nothing jumps, and a half-typed
+    // decline reason survives.
+    ListModel {
+        id: liveBlocks
+    }
+    onLiveChanged: {
+        const count = live.agent ? (live.blocks ?? []).length : 0
+        if (count < liveBlocks.count)
+            liveBlocks.clear()
+        while (liveBlocks.count < count)
+            liveBlocks.append({ blockIndex: liveBlocks.count })
+    }
+
     function send() {
         const text = input.text
         if (text.trim() === "" || chat.busy) return
@@ -565,10 +581,13 @@ Kirigami.Page {
                             })
                         }
                         Repeater {
-                            model: page.live.agent ? page.live.blocks : []
+                            model: liveBlocks
                             delegate: Loader {
                                 id: block
-                                required property var modelData
+                                required property int blockIndex
+                                // Read from the latest update, so the card
+                                // itself stays and keeps its state.
+                                readonly property var modelData: page.live.blocks?.[blockIndex] ?? ({})
                                 Layout.fillWidth: true
                                 sourceComponent: modelData.type === "call" ? liveCall : liveAnswer
                                 Component {
@@ -693,10 +712,10 @@ Kirigami.Page {
         readonly property bool hasThinking: (message.thinking ?? "") !== ""
         // An answer that only called tools: its calls follow as cards.
         readonly property bool onlyCalls: (message.toolCalls ?? 0) > 0 && (message.content ?? "") === ""
-        // While the model thinks, its reasoning is open; afterwards it folds
-        // away, and a click opens it again.
         property bool thinkingOpen: false
-        readonly property bool showThinking: isLive ? item.liveState.thinkingNow === true : thinkingOpen
+        // Folded by default, also while the model thinks: unfolding and
+        // folding on its own would make everything below jump.
+        readonly property bool showThinking: thinkingOpen
 
         spacing: Kirigami.Units.smallSpacing
 
