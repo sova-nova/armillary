@@ -106,7 +106,7 @@ Import it with:
   armillary import ~/Models/unsloth/gemma-3-270m-it-GGUF/gemma-3-270m-it-Q8_0.gguf
 ```
 
-Without `--quant` it picks the largest quant that fits your GPU and asks first. Files go to `~/Models/<user>/<repo>/` (change it with `--dir`), and a vision model's image input file (`mmproj`, F16 by default) comes along unless you pass `--no-mmproj`. An interrupted download resumes where it stopped, and each file is checked against the SHA-256 Hugging Face publishes. The verified checksum is remembered on the file, so `import` doesn't hash it a second time.
+Without `--quant` it picks the largest quant that fits your GPU, up to Q8_0, and asks first. Files go to `~/Models/<user>/<repo>/` (change it with `--dir`), and a vision model's image input file (`mmproj`, F16 by default) comes along unless you pass `--no-mmproj`. An interrupted download resumes where it stopped, and each file is checked against the SHA-256 Hugging Face publishes. The verified checksum is remembered on the file, so `import` doesn't hash it a second time.
 
 ### Look inside a model file
 

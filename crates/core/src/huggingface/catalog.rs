@@ -150,11 +150,19 @@ impl Catalog {
     /// The quant to offer first: the largest that fits on the GPU, with
     /// Q4_K_M (what most people run) chosen among quants of about that
     /// size. Unquantized files (F16, BF16, F32) are never picked: a
-    /// quantized one is nearly as good and much faster. When nothing fits
-    /// on the GPU: Q4_K_M, or else the smallest quant.
+    /// quantized one is nearly as good and much faster. Nothing larger
+    /// than the repo's Q8_0 either: quants above it (such as Unsloth's
+    /// UD-Q8_K_XL) cost memory and speed for a difference hard to notice.
+    /// When nothing fits on the GPU: Q4_K_M, or else the smallest quant.
     pub fn recommended(&self, gpu_free: u64, ram_free: u64) -> Option<&Quant> {
         let quantized = || self.quants.iter().filter(|q| !is_unquantized(&q.label));
+        let cap = self
+            .quants
+            .iter()
+            .find(|q| q.label.eq_ignore_ascii_case("Q8_0"))
+            .map_or(u64::MAX, Quant::size);
         let on_gpu: Vec<&Quant> = quantized()
+            .filter(|q| q.size() <= cap)
             .filter(|q| rough_fit(q.size(), gpu_free, ram_free) == Fit::Gpu)
             .collect();
         if let Some(largest) = on_gpu.iter().map(|q| q.size()).max() {
@@ -391,6 +399,17 @@ mod tests {
         assert_eq!(rough_fit(5 * GIB, 8 * GIB, 0), Fit::Gpu);
         assert_eq!(rough_fit(8 * GIB, 8 * GIB, 32 * GIB), Fit::Spills(2 * GIB));
         assert_eq!(rough_fit(80 * GIB, 8 * GIB, 32 * GIB), Fit::DoesNotFit);
+
+        // Above Q8_0 is never offered, though it fits.
+        let unsloth = Catalog::from_files(&[
+            file("m-Q4_K_M.gguf", GIB / 4),
+            file("m-Q8_0.gguf", GIB / 3),
+            file("m-UD-Q8_K_XL.gguf", GIB / 2),
+        ]);
+        assert_eq!(
+            unsloth.recommended(12 * GIB, 32 * GIB).unwrap().label,
+            "Q8_0"
+        );
 
         let unquantized_only = Catalog::from_files(&[file("m-F16.gguf", GIB)]);
         assert_eq!(

@@ -69,7 +69,7 @@ enum Command {
     Download {
         /// The repo: user/repo, hf.co/user/repo[:QUANT] or a Hugging Face link
         repo: String,
-        /// Quant to download, e.g. Q4_K_M (default: the largest that fits your GPU)
+        /// Quant to download, e.g. Q4_K_M (default: the largest that fits your GPU, up to Q8_0)
         #[arg(long)]
         quant: Option<String>,
         /// Image input file (mmproj) to download with it, e.g. F16 (default: F16 when the repo has one)
