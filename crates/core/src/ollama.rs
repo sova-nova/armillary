@@ -221,8 +221,9 @@ pub struct ToolFunction {
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
-    /// Only for models whose capabilities list "thinking": Ollama answers
-    /// any other model that sets it with HTTP 400.
+    /// `Some(true)` only for models whose capabilities list "thinking":
+    /// Ollama answers any other model that asks for it with HTTP 400.
+    /// `Some(false)` is accepted for every model.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub think: Option<bool>,
     /// Model options for this request only. A `num_ctx` different from

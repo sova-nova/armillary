@@ -755,7 +755,7 @@ mod tests {
         );
         let problem = result.unwrap_err().problem();
         assert!(
-            problem.message.contains("arguments badly"),
+            problem.message.contains("could not read"),
             "{}",
             problem.message
         );

@@ -712,6 +712,10 @@ Kirigami.Page {
         readonly property bool hasThinking: (message.thinking ?? "") !== ""
         // An answer that only called tools: its calls follow as cards.
         readonly property bool onlyCalls: (message.toolCalls ?? 0) > 0 && (message.content ?? "") === ""
+        // A finished answer with no text and no call: say so instead of
+        // showing a blank. (A stopped one already says "stopped".)
+        readonly property bool empty: !mine && !isLive && !message.stopped
+            && (message.content ?? "") === "" && (message.toolCalls ?? 0) === 0
         property bool thinkingOpen: false
         // Folded by default, also while the model thinks: unfolding and
         // folding on its own would make everything below jump.
@@ -781,7 +785,7 @@ Kirigami.Page {
             Layout.leftMargin: item.mine ? Kirigami.Units.gridUnit * 4 : Kirigami.Units.largeSpacing
             Layout.rightMargin: Kirigami.Units.largeSpacing
             Layout.maximumWidth: item.width - Layout.leftMargin - Layout.rightMargin
-            visible: ((item.message.content ?? "") !== "" || !item.isLive) && !item.onlyCalls
+            visible: (item.message.content ?? "") !== "" && !item.onlyCalls
             implicitWidth: body.implicitWidth + Kirigami.Units.largeSpacing * 2
             implicitHeight: body.implicitHeight + Kirigami.Units.largeSpacing * 2
             radius: Kirigami.Units.cornerRadius
@@ -802,6 +806,24 @@ Kirigami.Page {
                 selectedTextColor: Kirigami.Theme.highlightedTextColor
                 onLinkActivated: link => Qt.openUrlExternally(link)
             }
+        }
+
+        QQC2.Label {
+            Layout.fillWidth: true
+            Layout.leftMargin: Kirigami.Units.largeSpacing
+            Layout.rightMargin: Kirigami.Units.largeSpacing
+            visible: item.empty
+            wrapMode: Text.Wrap
+            color: Kirigami.Theme.neutralTextColor
+            // Many generated tokens with nothing delivered means the server
+            // dropped them: llama-server does this to gemma4 after a tool
+            // result, when the reply opens with a stray "<channel|>".
+            readonly property int written: item.message.stats?.outputTokens ?? 0
+            text: written > 4
+                ? "The model wrote " + page.tokens(written) + " tokens, but Ollama passed none of them on."
+                  + " Some models' replies get lost like this; Regenerate asks again."
+                : "The model ended without an answer" + (page.tools ? " or a tool call" : "")
+                  + ". Models do this now and then; Regenerate asks again."
         }
 
         RowLayout {

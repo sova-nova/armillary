@@ -403,11 +403,27 @@ impl Conversation {
         ChatRequest {
             model: model.to_owned(),
             messages,
-            think: can_think.then_some(self.think),
+            think: self.think_setting(can_think),
             options: self.context.map(|n| ChatOptions { num_ctx: Some(n) }),
             tools: self.tools.is_some().then(crate::agent::tools::definitions),
             truncate: self.tools.is_some().then_some(false),
             shift: self.tools.is_some().then_some(false),
+        }
+    }
+
+    /// What to send as `think`. Some models that don't list the
+    /// "thinking" ability reason anyway when not told otherwise (gemma4
+    /// imported from a GGUF does: its own template turns it on), and Ollama
+    /// can't turn it on for them, only off. In a chat with tools that
+    /// reasoning costs tool calls: such a model often reasons about a call
+    /// and then never makes it. So tool chats turn it off.
+    fn think_setting(&self, can_think: bool) -> Option<bool> {
+        if can_think {
+            Some(self.think)
+        } else if self.tools.is_some() {
+            Some(false)
+        } else {
+            None
         }
     }
 
@@ -659,11 +675,18 @@ pub fn problem(error: &OllamaError) -> Problem {
                 hint: Some("Choose a model that lists tools among its abilities, or turn Tools off for this chat.".into()),
             }
         }
-        OllamaError::Api { message, .. } if message.contains("invalid tool call arguments") => Problem {
-            kind: ProblemKind::Ollama,
-            message: "The model tried to call a tool but wrote its arguments badly, so Ollama could not read the call.".into(),
-            hint: Some("Small models do this now and then. Retry sends the same conversation again; if it keeps happening, try a larger model.".into()),
-        },
+        // llama-server could not read the call the model wrote: arguments
+        // that aren't JSON, or output its parser gave up on.
+        OllamaError::Api { message, .. }
+            if message.contains("invalid tool call arguments")
+                || message.contains("levels deep") =>
+        {
+            Problem {
+                kind: ProblemKind::Ollama,
+                message: "The model tried to call a tool but wrote the call in a way Ollama could not read.".into(),
+                hint: Some("Models do this now and then. Retry sends the same conversation again; if it keeps happening, try a larger model.".into()),
+            }
+        }
         OllamaError::Api { message, .. } => {
             let hint = crate::server::log::explain(message).map(str::to_owned).or_else(|| {
                 if message.contains("not found") {
@@ -1145,11 +1168,30 @@ mod tests {
             "llama-server returned invalid tool call arguments for \"edit_file\": unexpected end of JSON input",
         ));
         assert_eq!(p.kind, ProblemKind::Ollama);
-        assert!(p.message.contains("arguments badly"));
+        assert!(p.message.contains("could not read"));
         let p = problem(&api(
             "registry.ollama.ai/library/gemma3:latest does not support tools",
         ));
         assert_eq!(p.message, "This model can't call tools.");
+        let p = problem(&api(
+            "llama-server chat error: map[code:500 message:input is nested more than 64 levels deep type:server_error]",
+        ));
+        assert!(p.message.contains("could not read"), "{}", p.message);
+    }
+
+    #[test]
+    fn tool_chats_turn_off_reasoning_the_model_cant_choose() {
+        let mut c = Conversation::new(None);
+        c.push_user("hi");
+        // A plain chat leaves such a model alone.
+        assert_eq!(c.request("gemma4", false).think, None);
+        // With tools it is turned off, which Ollama accepts for any model.
+        c.set_workspace(Some(Path::new("/home/me/project")));
+        assert_eq!(c.request("gemma4", false).think, Some(false));
+        // A model that can think still follows the Think switch.
+        assert_eq!(c.request("qwen3", true).think, Some(true));
+        c.think = false;
+        assert_eq!(c.request("qwen3", true).think, Some(false));
     }
 
     #[test]
