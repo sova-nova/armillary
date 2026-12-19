@@ -14,6 +14,7 @@ pub mod hardware;
 pub mod huggingface;
 pub mod import;
 pub mod model_info;
+pub mod models;
 pub mod ollama;
 pub mod paths;
 pub mod server;

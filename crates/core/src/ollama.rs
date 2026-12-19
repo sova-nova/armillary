@@ -110,6 +110,8 @@ pub struct LocalModel {
     pub name: String,
     pub size: u64,
     pub digest: String,
+    /// When the model was created or last changed (RFC 3339).
+    pub modified_at: String,
     pub details: ModelDetails,
 }
 
@@ -553,6 +555,22 @@ impl Client {
         let response = self
             .http
             .post(self.endpoint("api/generate"))
+            .timeout(UNLOAD_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| self.request_error(e))?;
+        Self::check(response).await.map(|_| ())
+    }
+
+    /// Deletes an installed model (`DELETE /api/delete`). Ollama removes
+    /// its manifest and every blob no other model uses, but leaves the
+    /// model loaded if it is in memory.
+    pub async fn delete(&self, model: &str) -> Result<(), OllamaError> {
+        let body = serde_json::json!({ "model": model });
+        let response = self
+            .http
+            .delete(self.endpoint("api/delete"))
             .timeout(UNLOAD_TIMEOUT)
             .json(&body)
             .send()

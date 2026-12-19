@@ -15,6 +15,7 @@ use armillary_core::huggingface::settings::{self as hf_settings, HubSettings};
 use armillary_core::huggingface::{self, Catalog, Hub, Query, RepoId};
 use armillary_core::import::{self, Done, Event, ImportOptions, ImportPlan, Verification};
 use armillary_core::model_info::{ModelInfo, format_parameter_count};
+use armillary_core::models::{self, DeletePlan, Installed, Library, PlanError};
 use armillary_core::ollama::{self, Client};
 use clap::{Parser, Subcommand};
 
@@ -84,6 +85,23 @@ enum Command {
         #[arg(long)]
         yes: bool,
         /// Ollama server to check the model against; overrides OLLAMA_HOST
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// List the installed models, with tuned variants under the model they share weights with
+    Models {
+        /// Server address; overrides OLLAMA_HOST (default http://127.0.0.1:11434)
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Delete an installed model, unloading it first if it is in memory
+    Rm {
+        /// Installed model name, e.g. gemma4 or gemma4:12b
+        model: String,
+        /// Don't ask first
+        #[arg(long)]
+        yes: bool,
+        /// Server address; overrides OLLAMA_HOST (default http://127.0.0.1:11434)
         #[arg(long)]
         host: Option<String>,
     },
@@ -157,6 +175,8 @@ fn main() -> ExitCode {
             yes,
             host,
         }),
+        Command::Models { host } => run_models(host),
+        Command::Rm { model, yes, host } => run_rm(&model, yes, host),
         Command::Import {
             file,
             name,
@@ -317,6 +337,141 @@ fn run_doctor(host: Option<String>) -> Result<ExitCode, String> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+fn run_models(host: Option<String>) -> Result<ExitCode, String> {
+    let client = client(host)?;
+    let library = runtime()?
+        .block_on(models::library(&client))
+        .map_err(|e| e.to_string())?;
+    println!("{}", where_models_are(&library));
+    if library.groups.is_empty() {
+        println!(
+            "\nNo models installed. Find one with `armillary search`, or import a GGUF with `armillary import`."
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    println!();
+    let rows: Vec<[String; 4]> = library
+        .groups
+        .iter()
+        .flat_map(|group| {
+            group.models.iter().enumerate().map(|(i, m)| {
+                let (name, size) = if i == 0 {
+                    (m.name.clone(), format!("{:.2} GiB", gib(m.size)))
+                } else {
+                    (format!("  {}", m.name), "same weights".to_owned())
+                };
+                let date = m.modified_at.get(..10).unwrap_or("").to_owned();
+                let loaded = if m.loaded { "  loaded" } else { "" };
+                [name, kind(m), size, format!("{date}{loaded}")]
+            })
+        })
+        .collect();
+    let width = |c: usize| rows.iter().map(|r| r[c].chars().count()).max().unwrap_or(0);
+    let (w0, w1, w2) = (width(0), width(1), width(2));
+    for [name, kind, size, rest] in &rows {
+        println!("  {name:<w0$}  {kind:<w1$}  {size:>w2$}  {rest}");
+    }
+    let count = library.models().count();
+    let variants = count - library.groups.len();
+    if variants > 0 {
+        println!(
+            "\nIndented models are tuned variants: they use the weights of the model above them and take no extra space."
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// "Models of your own ollama serve, in ~/.ollama/models:"
+fn where_models_are(library: &Library) -> String {
+    let owner = models::describe_owner(&library.owner);
+    match &library.store {
+        Some(store) => format!("Models of {owner}, in {}:", display::path(store)),
+        None => format!("Models of {owner} at {}:", library.server_url),
+    }
+}
+
+/// "12B · Q4_K_M", or whichever part Ollama knows.
+fn kind(model: &Installed) -> String {
+    let d = &model.details;
+    [d.parameter_size.as_str(), d.quantization_level.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn run_rm(name: &str, yes: bool, host: Option<String>) -> Result<ExitCode, String> {
+    let client = client(host)?;
+    let runtime = runtime()?;
+    let plan = match runtime.block_on(models::plan_delete(&client, name)) {
+        Ok(plan) => plan,
+        Err(PlanError::NotInstalled(_)) => {
+            return Err(format!(
+                "{name} is not installed on this server (see `armillary models`)"
+            ));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+    for line in describe_delete(&plan) {
+        println!("  {line}");
+    }
+    if !yes
+        && !ask(
+            &format!("Delete {}?", plan.name),
+            "re-run with --yes to delete",
+        )?
+    {
+        println!("Nothing deleted.");
+        return Ok(ExitCode::FAILURE);
+    }
+    runtime
+        .block_on(models::delete(&client, &plan.name))
+        .map_err(|e| format!("could not delete {}: {e}", plan.name))?;
+    println!("{}  Deleted {}.", label(Level::Ok), plan.name);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What deleting a model does, one sentence per line.
+fn describe_delete(plan: &DeletePlan) -> Vec<String> {
+    let mut lines = Vec::new();
+    let others = plan.sharing.join(", ");
+    lines.push(match (plan.exact, plan.sharing.is_empty()) {
+        (true, true) => format!("Frees {:.2} GiB.", gib(plan.frees)),
+        (true, false) if plan.frees < 1 << 20 => {
+            format!(
+                "Frees almost nothing: its weights are also used by {others}, which keeps working."
+            )
+        }
+        (true, false) => format!(
+            "Frees {:.2} GiB. Some of its weights are also used by {others}, which keeps working.",
+            gib(plan.frees)
+        ),
+        (false, _) => format!(
+            "Frees at most {:.2} GiB (the server's files can't be read from here).",
+            gib(plan.frees)
+        ),
+    });
+    if plan.loaded {
+        lines.push("It is loaded in memory; it is unloaded first.".into());
+    }
+    match plan.chats {
+        0 => {}
+        1 => lines.push("1 saved chat used it. The chat stays, but can't go on until the model is installed again.".into()),
+        n => lines.push(format!("{n} saved chats used it. They stay, but can't go on until the model is installed again.")),
+    }
+    lines.push(match &plan.source {
+        Some(file) => format!(
+            "This can't be undone. To get it back, import {} again.",
+            display::path(file)
+        ),
+        None => format!(
+            "This can't be undone. To get it back, import its GGUF again, or `ollama pull {}` if it came from Ollama's library.",
+            plan.name
+        ),
+    });
+    lines
 }
 
 fn run_import(

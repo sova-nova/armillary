@@ -14,6 +14,7 @@
 - **`inspect`** reads a GGUF file's header and shows what's inside (architecture, real parameter count, quantization, context length, chat template, split parts, vision projector) in milliseconds, without loading the model.
 - **`doctor`** tells you which Ollama server is answering, who runs it (your own `ollama serve`, the systemd service or another user), where its models are stored, and points out mix-ups, such as models sitting in a store the running server can't see.
 - **`estimate`** works out how much memory an installed model needs at a given context length and KV cache type, layer by layer as llama.cpp allocates it, and tells you whether it fits on your GPU or will spill onto the CPU.
+- **`models`** and **`rm`** list what's installed, with tuned variants under the model whose weights they share, and delete a model after saying how much space that actually frees.
 - **`import`** turns a GGUF into an Ollama model in one step: it suggests a name, checks that your Ollama supports the architecture, imports every shard of a split model, avoids duplicating multi-GB files when it can, and loads the model once to prove it runs.
 
 ## Why this exists
@@ -206,6 +207,26 @@ Useful options:
 | `--host URL` | Talk to another server (otherwise `OLLAMA_HOST`, then `127.0.0.1:11434`) |
 
 For a split model (`-00001-of-00003.gguf`), pass any shard; all of them are imported.
+
+### List and delete models
+
+```console
+$ armillary models
+Models of your own ollama serve, in ~/.ollama/models:
+
+  gemma-3-270m-it:q8_0         268.10M · Q8_0      0.27 GiB  2026-12-18
+    gemma-3-270m-it:long-ctx   268.10M · Q8_0  same weights  2026-12-18  loaded
+
+Indented models are tuned variants: they use the weights of the model above them and take no extra space.
+
+$ armillary rm gemma-3-270m-it:long-ctx
+  Frees almost nothing: its weights are also used by gemma-3-270m-it:q8_0, which keeps working.
+  It is loaded in memory; it is unloaded first.
+  This can't be undone. To get it back, import ~/Models/unsloth/gemma-3-270m-it-GGUF/gemma-3-270m-it-Q8_0.gguf again.
+Delete gemma-3-270m-it:long-ctx? [y/N]
+```
+
+`rm` says how much space a delete really gives back: Ollama only removes weight files no other model uses, so deleting a tuned variant, or a model that still has variants, frees almost nothing. Ollama also leaves a deleted model in memory if it is loaded, so `rm` unloads it first. Saved chats that used the model are kept.
 
 ## How it works
 
