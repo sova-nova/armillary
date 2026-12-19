@@ -3,6 +3,7 @@
 //! No GUI code lives here (ADR 0004), so the command-line tool builds
 //! without Qt and the logic can be tested on its own.
 
+pub mod agent;
 pub mod arch_support;
 pub mod blob;
 pub mod chat;
