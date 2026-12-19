@@ -717,7 +717,7 @@ async fn show_repo(hub: &Hub, id: &RepoId, wanted: Option<&str>) -> Result<(), S
         println!("No GGUF model files that Ollama can import.");
         return Ok(());
     }
-    let memory = free_memory().await;
+    let memory = hardware::free_now().await;
     let recommended = catalog
         .recommended(memory.0, memory.1)
         .map(|q| q.label.clone());
@@ -734,17 +734,6 @@ async fn show_repo(hub: &Hub, id: &RepoId, wanted: Option<&str>) -> Result<(), S
         );
     }
     Ok(())
-}
-
-/// GPU memory free for models and RAM available, for the rough fit badges.
-async fn free_memory() -> (u64, u64) {
-    let gpu = hardware::gpus()
-        .await
-        .into_iter()
-        .next()
-        .map_or(0, |g| g.total.saturating_sub(g.used));
-    let ram = hardware::ram().map_or(0, |r| r.available);
-    (gpu, ram)
 }
 
 fn print_catalog(
@@ -846,7 +835,7 @@ fn run_download(args: DownloadArgs) -> Result<ExitCode, String> {
             "{id} has no GGUF model files that Ollama can import"
         ));
     }
-    let memory = runtime.block_on(free_memory());
+    let memory = runtime.block_on(hardware::free_now());
     let wanted = args.quant.or(tag);
     let recommended = catalog.recommended(memory.0, memory.1);
     println!("{id}  (commit {})", &repo.commit[..12]);

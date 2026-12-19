@@ -41,6 +41,14 @@ Kirigami.ApplicationWindow {
         parallel: JSON.parse(server.effective).parallel ?? 1
     }
 
+    HubBrowser {
+        id: hubBrowser
+        cache: JSON.parse(server.effective).cacheType ?? "f16"
+        parallel: JSON.parse(server.effective).parallel ?? 1
+    }
+    // Which tab of the Import page was open last.
+    property int importTab: 0
+
     ServerControl {
         id: server
     }
@@ -97,6 +105,7 @@ Kirigami.ApplicationWindow {
             if (server.state === "running" || server.state === "external") {
                 chat.refresh()
                 importer.refresh()
+                hubBrowser.refresh()
             }
         }
     }
@@ -216,7 +225,7 @@ Kirigami.ApplicationWindow {
     function showImporter() {
         currentPage = "import"
         pageStack.clear()
-        pageStack.push(importPage, { importer: importer, server: server })
+        pageStack.push(importPage, { importer: importer, server: server, hub: hubBrowser, tab: importTab })
         importer.refresh()
     }
 

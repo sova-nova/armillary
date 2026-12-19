@@ -4,6 +4,7 @@
 mod app;
 mod chat;
 mod control;
+mod hub;
 mod importer;
 mod live;
 mod planner;

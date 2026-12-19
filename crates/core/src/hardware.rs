@@ -138,6 +138,17 @@ fn parse_nvidia_smi(text: &str) -> Vec<GpuMemory> {
         .collect()
 }
 
+/// Memory free right now for a quick fit hint: the first GPU's unused
+/// memory and available RAM, in bytes (0 when unknown).
+pub async fn free_now() -> (u64, u64) {
+    let gpu = gpus()
+        .await
+        .into_iter()
+        .next()
+        .map_or(0, |g| g.total.saturating_sub(g.used));
+    (gpu, ram().map_or(0, |r| r.available))
+}
+
 pub fn ram() -> Option<Ram> {
     parse_meminfo(&fs::read_to_string("/proc/meminfo").ok()?)
 }
