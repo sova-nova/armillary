@@ -122,14 +122,9 @@ Kirigami.ScrollablePage {
                 default: return ""
                 }
             }
-            actions: [
-                Kirigami.Action {
-                    text: "Start"
-                    icon.name: "media-playback-start"
-                    visible: page.server.state === "exited" || page.server.state === "stopped"
-                    onTriggered: page.server.start()
-                }
-            ]
+            // Left out rather than hidden: even an invisible action makes
+            // InlineMessage's height a binding loop when the text wraps.
+            actions: ["stopped", "exited"].includes(page.server.state) ? [startAction] : []
         }
 
         Kirigami.InlineMessage {
@@ -463,6 +458,14 @@ Kirigami.ScrollablePage {
                 logView.scrollToEnd()
             }
         }
+    }
+
+    // The state banner's button.
+    Kirigami.Action {
+        id: startAction
+        text: "Start"
+        icon.name: "media-playback-start"
+        onTriggered: page.server.start()
     }
 
     ListModel { id: logModel }
