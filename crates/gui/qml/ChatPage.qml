@@ -228,25 +228,41 @@ Kirigami.Page {
             Layout.minimumWidth: 0
             spacing: 0
 
-            RowLayout {
+            // Wraps onto more lines when the window is narrow. As one fixed
+            // row it would push the whole chat past the window's edge.
+            Flow {
+                id: topBar
                 Layout.fillWidth: true
+                Layout.preferredWidth: 0
                 Layout.margins: Kirigami.Units.smallSpacing
+                spacing: Kirigami.Units.smallSpacing
 
-                QQC2.ComboBox {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: Kirigami.Units.gridUnit * 6
-                    Layout.maximumWidth: Kirigami.Units.gridUnit * 16
-                    model: page.models
-                    enabled: !page.chat.busy
-                    currentIndex: page.models.indexOf(page.conversation.model ?? "")
-                    // A saved chat whose model was deleted says so.
-                    displayText: currentIndex >= 0 ? currentText
-                        : page.conversation.model && page.models.length > 0
-                            ? page.conversation.model + " (not installed)"
-                        : "Choose a model"
-                    onActivated: index => page.chat.setModel(page.models[index])
+                readonly property real lineHeight: Math.max(modelBox.implicitHeight, unloadButton.implicitHeight,
+                                                            saveSwitch.implicitHeight, meterBox.implicitHeight)
+
+                Item {
+                    height: topBar.lineHeight
+                    width: Math.max(Kirigami.Units.gridUnit * 6,
+                                    Math.min(Kirigami.Units.gridUnit * 16,
+                                             topBar.width - unloadButton.implicitWidth - topBar.spacing))
+
+                    QQC2.ComboBox {
+                        id: modelBox
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: parent.width
+                        model: page.models
+                        enabled: !page.chat.busy
+                        currentIndex: page.models.indexOf(page.conversation.model ?? "")
+                        // A saved chat whose model was deleted says so.
+                        displayText: currentIndex >= 0 ? currentText
+                            : page.conversation.model && page.models.length > 0
+                                ? page.conversation.model + " (not installed)"
+                            : "Choose a model"
+                        onActivated: index => page.chat.setModel(page.models[index])
+                    }
                 }
                 QQC2.Button {
+                    height: topBar.lineHeight
                     visible: page.models.length === 0
                     text: "Import a model…"
                     icon.name: "document-import"
@@ -255,6 +271,8 @@ Kirigami.Page {
                     onClicked: applicationWindow().showImporter()
                 }
                 QQC2.ToolButton {
+                    id: unloadButton
+                    height: topBar.lineHeight
                     text: "Unload"
                     icon.name: "media-eject"
                     // While an answer streams, Unload stops it first.
@@ -267,6 +285,7 @@ Kirigami.Page {
                 }
                 QQC2.Switch {
                     id: saveSwitch
+                    height: topBar.lineHeight
                     text: "Save"
                     enabled: !page.chat.busy
                     checked: page.chat.saved
@@ -286,6 +305,7 @@ Kirigami.Page {
                     }
                 }
                 QQC2.Switch {
+                    height: topBar.lineHeight
                     text: "Think"
                     visible: page.chat.canThink
                     enabled: !page.chat.busy
@@ -295,6 +315,7 @@ Kirigami.Page {
                     QQC2.ToolTip.visible: hovered
                 }
                 QQC2.Switch {
+                    height: topBar.lineHeight
                     text: "Tools"
                     // Also shown for a chat that has tools on with a model
                     // that can't use them, so they can be turned off.
@@ -317,6 +338,7 @@ Kirigami.Page {
                 // ── Context meter: click to change this chat's context ──
                 QQC2.ToolButton {
                     id: meterBox
+                    height: topBar.lineHeight
                     visible: page.meter.limit !== undefined
                     enabled: !page.chat.busy
                     readonly property real share: page.meter.used ? page.meter.used / page.meter.limit : 0
@@ -362,6 +384,7 @@ Kirigami.Page {
 
             // ── The folder the tools work in ──
             RowLayout {
+                id: folderRow
                 Layout.fillWidth: true
                 Layout.leftMargin: Kirigami.Units.largeSpacing
                 Layout.rightMargin: Kirigami.Units.smallSpacing
@@ -393,6 +416,11 @@ Kirigami.Page {
                 QQC2.ToolButton {
                     text: "Change folder…"
                     icon.name: "folder-symbolic"
+                    // Only the icon when there is little room for the path.
+                    display: folderRow.width < Kirigami.Units.gridUnit * 22 ? QQC2.AbstractButton.IconOnly
+                        : QQC2.AbstractButton.TextBesideIcon
+                    QQC2.ToolTip.text: text
+                    QQC2.ToolTip.visible: hovered && display === QQC2.AbstractButton.IconOnly
                     enabled: !page.chat.busy
                     onClicked: workspaceDialog.open()
                 }
@@ -734,6 +762,9 @@ Kirigami.Page {
             visible: item.dropMarker
             Kirigami.Separator { Layout.fillWidth: true }
             QQC2.Label {
+                Layout.maximumWidth: item.width - Kirigami.Units.gridUnit * 6
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
                 text: "The model can no longer see the messages above (estimated)"
                 font: Kirigami.Theme.smallFont
                 color: Kirigami.Theme.neutralTextColor
@@ -990,7 +1021,10 @@ Kirigami.Page {
                 text: card.call.diff ?? ""
             }
             // No button is the default: an approval is always a click.
-            RowLayout {
+            Flow {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 0
+                spacing: Kirigami.Units.smallSpacing
                 visible: !card.declining
                 QQC2.Button {
                     text: "Allow"
@@ -1292,7 +1326,9 @@ Kirigami.Page {
         parent: meterBox
         x: parent.width - width
         y: parent.height + Kirigami.Units.smallSpacing
-        width: Kirigami.Units.gridUnit * 24
+        // Kept inside the window, however narrow it is.
+        margins: Kirigami.Units.smallSpacing
+        width: Math.min(Kirigami.Units.gridUnit * 24, page.width - margins * 2)
         padding: Kirigami.Units.largeSpacing
         closePolicy: QQC2.Popup.CloseOnEscape | QQC2.Popup.CloseOnPressOutsideParent
 
